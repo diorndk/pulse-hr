@@ -22,7 +22,7 @@ Aplikasi referensi lengkap (**Java 21 + Spring Boot 3.4 + PostgreSQL + Redis + A
                    │                                    + Resilience4j Circuit Breaker
                    │                                 4. Strategy Validation Policies (in-memory)
                    ▼                                 5. Kafka Producer (key = employeeId) -> 202 Accepted
-            [ PostgreSQL 16 ]                                  │
+            [ PostgreSQL 17 ]                                  │
          • UNIQUE (emp, work_date)                             ▼
          • @Version Optimistic Lock              [ Kafka: attendance.clock-in.v1 (6 partitions) ]
          • SELECT FOR UPDATE (clock-out)                       │
