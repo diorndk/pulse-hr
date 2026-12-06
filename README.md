@@ -49,7 +49,7 @@ Tidak butuh Docker! Semua test berjalan mandiri dalam beberapa detik:
 mvn test
 ```
 
-### 2. Jalankan Full Stack Lokal (PostgreSQL 16 + Redis 7 + Apache Kafka 3.8 KRaft)
+### 2. Jalankan Full Stack Lokal (PostgreSQL 17 + Redis 8 + Apache Kafka 3.8 KRaft)
 ```bash
 docker compose up -d
 mvn spring-boot:run
