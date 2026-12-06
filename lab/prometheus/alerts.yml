@@ -1,0 +1,56 @@
+groups:
+  - name: pulsehr_sre_slo_alerts
+    rules:
+      - alert: PulseHrHigh5xxErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status=~"5.."}[2m]))
+          /
+          clamp_min(sum(rate(http_server_requests_seconds_count[2m])), 0.001) > 0.01
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PulseHR HTTP 5xx error rate > 1% (SLO burn alert)"
+
+      - alert: PulseHrAttendancePunchLatencyBreach
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_server_requests_seconds_bucket{uri=~"/api/v2/attendance/.*"}[2m]))
+          ) > 0.250
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "V2 Attendance p95 latency exceeded 250ms SLO for > 2 minutes"
+
+      - alert: PulseHrDeadLetterMessagesDetected
+        expr: increase(pulsehr_attendance_kafka_dlt_received_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Poison-pill or unrecoverable message routed to attendance.clock-in.v1.dlt"
+
+      - alert: PulseHrAsyncPunchRejectionsSpike
+        expr: increase(pulsehr_attendance_kafka_rejected_total[5m]) > 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated async attendance punch rejections (check invalid state transitions)"
+
+      - alert: PulseHrRedisCircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{name="redisCache",state="open"} == 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis Circuit Breaker is OPEN; app is running in degraded DB-fallback mode"
+
+      - alert: PulseHrHikariConnectionStarvation
+        expr: hikaricp_connections_pending > 5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HikariCP has > 5 pending threads waiting for a PostgreSQL connection"

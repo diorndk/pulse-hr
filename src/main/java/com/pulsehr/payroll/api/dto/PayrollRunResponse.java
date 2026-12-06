@@ -17,10 +17,28 @@ public record PayrollRunResponse(
         int processedCount,
         int failedCount,
         BigDecimal totalNetPayout,
+        long lastEmployeeId,
+        String errorSummary,
         Long durationMillis,
         Instant startedAt,
         Instant completedAt
 ) {
+    public PayrollRunResponse(Long id,
+                              int periodYear,
+                              int periodMonth,
+                              ExecutionMode executionMode,
+                              PayrollRunStatus status,
+                              int totalEmployees,
+                              int processedCount,
+                              int failedCount,
+                              BigDecimal totalNetPayout,
+                              Long durationMillis,
+                              Instant startedAt,
+                              Instant completedAt) {
+        this(id, periodYear, periodMonth, executionMode, status, totalEmployees,
+                processedCount, failedCount, totalNetPayout, 0L, null, durationMillis, startedAt, completedAt);
+    }
+
     public static PayrollRunResponse from(PayrollRun run) {
         return new PayrollRunResponse(
                 run.getId(),
@@ -32,6 +50,8 @@ public record PayrollRunResponse(
                 run.getProcessedCount(),
                 run.getFailedCount(),
                 run.getTotalNetPayout(),
+                run.getLastEmployeeId(),
+                run.getErrorSummary(),
                 run.getDurationMillis(),
                 run.getStartedAt(),
                 run.getCompletedAt()

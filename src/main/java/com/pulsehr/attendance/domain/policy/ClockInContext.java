@@ -1,23 +1,30 @@
 package com.pulsehr.attendance.domain.policy;
 
 import com.pulsehr.employee.domain.Employee;
+import com.pulsehr.tenant.feature.TenantFeatureContext;
 
 import java.time.Instant;
 import java.time.LocalDate;
 
 /**
- * Immutable context object yang dikirimkan ke setiap {@link AttendanceValidationPolicy}.
- *
- * <p><b>TEACHING NOTE (Parameter Object Pattern + Immutability):</b>
- * Jika suatu hari kita menambahkan validasi baru (mis. IP address atau deviceId),
- * kita cukup menambahkan field di record ini tanpa mengubah signature method di 10 class policy!
- * Karena berbentuk {@code record}, objek ini 100% immutable dan aman dipakai lintas thread.
+ * Immutable context passed to every {@link AttendanceValidationPolicy}.
  */
 public record ClockInContext(
         Employee employee,
         LocalDate workDate,
         Instant clockInAt,
         double latitude,
-        double longitude
+        double longitude,
+        boolean wfh,
+        String clientIp,
+        TenantFeatureContext tenantFeatures
 ) {
+    public ClockInContext(Employee employee,
+                          LocalDate workDate,
+                          Instant clockInAt,
+                          double latitude,
+                          double longitude) {
+        this(employee, workDate, clockInAt, latitude, longitude, false, null,
+                TenantFeatureContext.defaultContext(employee.getTenantId()));
+    }
 }

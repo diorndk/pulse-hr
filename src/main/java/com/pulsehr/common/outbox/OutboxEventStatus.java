@@ -5,6 +5,7 @@ package com.pulsehr.common.outbox;
  */
 public enum OutboxEventStatus {
     PENDING,
+    PROCESSING,
     PUBLISHED,
     FAILED
 }

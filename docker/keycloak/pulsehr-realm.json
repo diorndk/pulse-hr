@@ -1,0 +1,93 @@
+{
+  "realm": "pulsehr",
+  "enabled": true,
+  "sslRequired": "none",
+  "roles": {
+    "realm": [
+      { "name": "EMPLOYEE", "description": "Standard employee self-service attendance access" },
+      { "name": "HR_ADMIN", "description": "Payroll & HR management access" },
+      { "name": "TENANT_ADMIN", "description": "Tenant feature flag & configuration admin" }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "pulsehr-postman",
+      "name": "PulseHR Postman / Bruno Client",
+      "enabled": true,
+      "publicClient": true,
+      "protocol": "openid-connect",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": ["*"],
+      "webOrigins": ["*"],
+      "protocolMappers": [
+        {
+          "name": "tenant-id-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tenant_id",
+            "claim.name": "tenant_id",
+            "jsonType.label": "long",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "employee-id-mapper",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "employee_id",
+            "claim.name": "employee_id",
+            "jsonType.label": "long",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "budi",
+      "email": "budi.santoso@pulsehr.local",
+      "firstName": "Budi",
+      "lastName": "Santoso",
+      "enabled": true,
+      "emailVerified": true,
+      "attributes": {
+        "tenant_id": ["1"],
+        "employee_id": ["1"]
+      },
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": ["EMPLOYEE"]
+    },
+    {
+      "username": "hr-pulse",
+      "email": "hr@pulsehr.local",
+      "firstName": "HR",
+      "lastName": "PulseDefault",
+      "enabled": true,
+      "emailVerified": true,
+      "attributes": { "tenant_id": ["1"] },
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": ["EMPLOYEE", "HR_ADMIN", "TENANT_ADMIN"]
+    },
+    {
+      "username": "admin-acme",
+      "email": "admin@acme.local",
+      "firstName": "Admin",
+      "lastName": "AcmeCorp",
+      "enabled": true,
+      "emailVerified": true,
+      "attributes": { "tenant_id": ["2"] },
+      "credentials": [{ "type": "password", "value": "password123", "temporary": false }],
+      "realmRoles": ["EMPLOYEE", "HR_ADMIN", "TENANT_ADMIN"]
+    }
+  ]
+}

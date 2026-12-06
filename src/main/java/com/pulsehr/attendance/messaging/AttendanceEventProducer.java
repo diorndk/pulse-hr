@@ -43,15 +43,15 @@ public class AttendanceEventProducer {
      * jika seluruh broker Kafka sedang unreachable.
      */
     public void publishClockIn(AttendanceClockInEvent event) {
-        String partitionKey = String.valueOf(event.employeeId());
+        String partitionKey = event.tenantId() + ":" + event.employeeId();
         try {
             kafkaTemplate.send(clockInTopic, partitionKey, event).get(3, TimeUnit.SECONDS);
             publishedCounter.increment();
-            log.info("Published AttendanceClockInEvent eventId={} employeeId={} to topic={}",
-                    event.eventId(), event.employeeId(), clockInTopic);
+            log.info("Published AttendanceClockInEvent eventId={} tenantId={} employeeId={} to topic={}",
+                    event.eventId(), event.tenantId(), event.employeeId(), clockInTopic);
         } catch (Exception ex) {
-            log.error("Failed to publish AttendanceClockInEvent eventId={} employeeId={}: {}",
-                    event.eventId(), event.employeeId(), ex.getMessage());
+            log.error("Failed to publish AttendanceClockInEvent eventId={} tenantId={} employeeId={}: {}",
+                    event.eventId(), event.tenantId(), event.employeeId(), ex.getMessage());
             throw new IllegalStateException("Unable to enqueue attendance event to Kafka", ex);
         }
     }

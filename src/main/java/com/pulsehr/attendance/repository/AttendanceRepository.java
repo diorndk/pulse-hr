@@ -41,9 +41,21 @@ public interface AttendanceRepository extends JpaRepository<AttendanceRecord, Lo
             @Param("workDate") LocalDate workDate
     );
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT a FROM AttendanceRecord a WHERE a.tenantId = :tenantId AND a.employeeId = :employeeId AND a.workDate = :workDate")
+    Optional<AttendanceRecord> findByTenantIdAndEmployeeIdAndWorkDateForUpdate(
+            @Param("tenantId") Long tenantId,
+            @Param("employeeId") Long employeeId,
+            @Param("workDate") LocalDate workDate
+    );
+
     boolean existsByEmployeeIdAndWorkDate(Long employeeId, LocalDate workDate);
 
+    boolean existsByTenantIdAndEmployeeIdAndWorkDate(Long tenantId, Long employeeId, LocalDate workDate);
+
     Optional<AttendanceRecord> findByIdempotencyKey(String idempotencyKey);
+
+    Optional<AttendanceRecord> findByTenantIdAndIdempotencyKey(Long tenantId, String idempotencyKey);
 
     List<AttendanceRecord> findAllByEmployeeIdAndWorkDateBetweenOrderByWorkDateAsc(
             Long employeeId,
@@ -51,12 +63,21 @@ public interface AttendanceRepository extends JpaRepository<AttendanceRecord, Lo
             LocalDate endDate
     );
 
-    /**
-     * Bulk query untuk Payroll Engine: mengambil seluruh absensi 1 bulan penuh dalam 1 query
-     * (memanfaatkan composite index {@code idx_attendance_work_date_employee}), lalu di-group
-     * per employeeId di memory. Menghindari 10.000 query terpisah ke PostgreSQL!
-     */
+    List<AttendanceRecord> findAllByTenantIdAndEmployeeIdAndWorkDateBetweenOrderByWorkDateAsc(
+            Long tenantId,
+            Long employeeId,
+            LocalDate startDate,
+            LocalDate endDate
+    );
+
     List<AttendanceRecord> findAllByWorkDateBetweenOrderByEmployeeIdAscWorkDateAsc(
+            LocalDate startDate,
+            LocalDate endDate
+    );
+
+    List<AttendanceRecord> findAllByTenantIdAndEmployeeIdInAndWorkDateBetweenOrderByEmployeeIdAscWorkDateAsc(
+            Long tenantId,
+            List<Long> employeeIds,
             LocalDate startDate,
             LocalDate endDate
     );

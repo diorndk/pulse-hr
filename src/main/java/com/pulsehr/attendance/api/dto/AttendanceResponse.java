@@ -15,11 +15,25 @@ public record AttendanceResponse(
         Long employeeId,
         LocalDate workDate,
         Instant clockInAt,
+        Instant breakOutAt,
+        Instant breakInAt,
         Instant clockOutAt,
         AttendanceStatus status,
         int lateMinutes,
+        int breakDurationMinutes,
         Integer workDurationMinutes
 ) {
+
+    public AttendanceResponse(Long id,
+                              Long employeeId,
+                              LocalDate workDate,
+                              Instant clockInAt,
+                              Instant clockOutAt,
+                              AttendanceStatus status,
+                              int lateMinutes,
+                              Integer workDurationMinutes) {
+        this(id, employeeId, workDate, clockInAt, null, null, clockOutAt, status, lateMinutes, 0, workDurationMinutes);
+    }
 
     public static AttendanceResponse from(AttendanceRecord record) {
         return new AttendanceResponse(
@@ -27,9 +41,12 @@ public record AttendanceResponse(
                 record.getEmployeeId(),
                 record.getWorkDate(),
                 record.getClockInAt(),
+                record.getBreakOutAt(),
+                record.getBreakInAt(),
                 record.getClockOutAt(),
                 record.getStatus(),
                 record.getLateMinutes(),
+                record.getBreakDurationMinutes(),
                 record.getWorkDurationMinutes()
         );
     }

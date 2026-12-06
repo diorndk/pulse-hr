@@ -8,4 +8,6 @@ import java.util.Optional;
 public interface ShiftRepository extends JpaRepository<Shift, Long> {
 
     Optional<Shift> findByCode(String code);
+
+    Optional<Shift> findByTenantIdAndId(Long tenantId, Long id);
 }

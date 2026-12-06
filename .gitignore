@@ -15,7 +15,13 @@ dependency-reduced-pom.xml
 .project
 .settings/
 
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
 # OS & Logs
 .DS_Store
 Thumbs.db
 *.log
+lab/logs/

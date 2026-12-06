@@ -1,21 +1,21 @@
 package com.pulsehr.attendance.messaging;
 
+import com.pulsehr.attendance.domain.PunchType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
 import java.time.Instant;
 
 /**
- * Entity untuk tabel {@code processed_events} (Idempotent Consumer Pattern).
+ * Deduplication & terminal outcome ledger for consumed Kafka attendance events.
  *
- * <p><b>TEACHING NOTE (Kenapa "Exactly-Once" di Distributed Systems dicapai lewat At-Least-Once + Idempotency?):</b>
- * Kafka consumer pada dasarnya memberikan <b>At-Least-Once delivery</b> (jika consumer crash setelah
- * DB commit tetapi sebelum offset di-commit ke Kafka, message yang sama akan dikirim ulang).
- * Dengan menyimpan {@code eventId} ke tabel {@code processed_events} <b>di dalam transaksi DB yang sama</b>
- * dengan insert {@code attendance_records}, pemrosesan ulang message yang sama akan langsung terdeteksi
- * dan di-skip dengan aman!
+ * <p>Guarantees both idempotency (preventing double execution on Kafka rebalance/redelivery)
+ * and full end-to-end observability ({@code PERSISTED}, {@code DUPLICATE}, or {@code REJECTED} with reason)
+ * so no accepted {@code 202} punch is ever silently lost.
  */
 @Entity
 @Table(name = "processed_events")
@@ -24,6 +24,23 @@ public class ProcessedEvent {
     @Id
     @Column(name = "event_id", nullable = false, length = 64)
     private String eventId;
+
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId = 1L;
+
+    @Column(name = "employee_id")
+    private Long employeeId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "punch_type", length = 20)
+    private PunchType punchType;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "outcome", nullable = false, length = 20)
+    private EventOutcome outcome = EventOutcome.PERSISTED;
+
+    @Column(name = "reason", length = 500)
+    private String reason;
 
     @Column(name = "consumer_group", nullable = false, length = 100)
     private String consumerGroup;
@@ -35,13 +52,64 @@ public class ProcessedEvent {
     }
 
     public ProcessedEvent(String eventId, String consumerGroup, Instant processedAt) {
+        this(eventId, 1L, null, PunchType.CLOCK_IN, EventOutcome.PERSISTED, null, consumerGroup, processedAt);
+    }
+
+    public ProcessedEvent(String eventId,
+                          Long tenantId,
+                          Long employeeId,
+                          PunchType punchType,
+                          EventOutcome outcome,
+                          String reason,
+                          String consumerGroup,
+                          Instant processedAt) {
         this.eventId = eventId;
+        this.tenantId = tenantId != null ? tenantId : 1L;
+        this.employeeId = employeeId;
+        this.punchType = punchType;
+        this.outcome = outcome != null ? outcome : EventOutcome.PERSISTED;
+        this.reason = reason != null && reason.length() > 500 ? reason.substring(0, 500) : reason;
         this.consumerGroup = consumerGroup;
         this.processedAt = processedAt;
     }
 
+    public static ProcessedEvent persisted(AttendanceClockInEvent event, String consumerGroup, Instant now) {
+        return new ProcessedEvent(event.eventId(), event.tenantId(), event.employeeId(),
+                event.punchType(), EventOutcome.PERSISTED, null, consumerGroup, now);
+    }
+
+    public static ProcessedEvent duplicate(AttendanceClockInEvent event, String reason, String consumerGroup, Instant now) {
+        return new ProcessedEvent(event.eventId(), event.tenantId(), event.employeeId(),
+                event.punchType(), EventOutcome.DUPLICATE, reason, consumerGroup, now);
+    }
+
+    public static ProcessedEvent rejected(AttendanceClockInEvent event, String reason, String consumerGroup, Instant now) {
+        return new ProcessedEvent(event.eventId(), event.tenantId(), event.employeeId(),
+                event.punchType(), EventOutcome.REJECTED, reason, consumerGroup, now);
+    }
+
     public String getEventId() {
         return eventId;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
+    }
+
+    public Long getEmployeeId() {
+        return employeeId;
+    }
+
+    public PunchType getPunchType() {
+        return punchType;
+    }
+
+    public EventOutcome getOutcome() {
+        return outcome;
+    }
+
+    public String getReason() {
+        return reason;
     }
 
     public String getConsumerGroup() {

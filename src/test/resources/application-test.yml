@@ -20,3 +20,6 @@ spring:
 pulsehr:
   kafka:
     enabled: false
+  redis:
+    pubsub:
+      enabled: false

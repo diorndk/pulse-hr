@@ -1,26 +1,21 @@
 package com.pulsehr.attendance.messaging;
 
 import com.pulsehr.attendance.domain.AttendanceStatus;
+import com.pulsehr.attendance.domain.PunchType;
 
 import java.time.Instant;
 import java.time.LocalDate;
 
 /**
- * Immutable Event Payload yang dikirim ke Kafka topic {@code attendance.clock-in.v1}.
- *
- * <p><b>TEACHING NOTE (Event Schema Design):</b>
- * <ul>
- *   <li>Selalu sertakan {@code eventId} (UUID unik) agar consumer bisa melakukan deduplikasi
- *       (Idempotent Consumer Pattern).</li>
- *   <li>Selalu sertakan {@code correlationId} agar tracing lintas async boundary (HTTP -> Kafka -> Consumer)
- *       tetap tersambung di log!</li>
- *   <li>Gunakan {@code employeeId} sebagai Kafka <b>Message Key</b> (bukan random key!), sehingga semua event
- *       milik karyawan yang sama selalu masuk ke <b>partisi yang sama</b> dan diproses berurutan (FIFO).</li>
- * </ul>
+ * Immutable Kafka event payload for all 4 daily attendance spikes
+ * ({@code CLOCK_IN}, {@code BREAK_OUT}, {@code BREAK_IN}, {@code CLOCK_OUT}).
+ * Partitioned by {@code tenantId:employeeId} to guarantee strict FIFO ordering per employee.
  */
 public record AttendanceClockInEvent(
         String eventId,
+        Long tenantId,
         Long employeeId,
+        PunchType punchType,
         LocalDate workDate,
         Instant clockInAt,
         double latitude,
@@ -30,4 +25,24 @@ public record AttendanceClockInEvent(
         String idempotencyKey,
         String correlationId
 ) {
+    public AttendanceClockInEvent {
+        if (punchType == null) {
+            punchType = PunchType.CLOCK_IN;
+        }
+    }
+
+    public AttendanceClockInEvent(String eventId,
+                                  Long tenantId,
+                                  Long employeeId,
+                                  LocalDate workDate,
+                                  Instant clockInAt,
+                                  double latitude,
+                                  double longitude,
+                                  AttendanceStatus status,
+                                  int lateMinutes,
+                                  String idempotencyKey,
+                                  String correlationId) {
+        this(eventId, tenantId, employeeId, PunchType.CLOCK_IN, workDate, clockInAt,
+                latitude, longitude, status, lateMinutes, idempotencyKey, correlationId);
+    }
 }

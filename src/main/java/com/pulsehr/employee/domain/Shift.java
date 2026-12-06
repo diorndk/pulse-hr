@@ -1,12 +1,15 @@
 package com.pulsehr.employee.domain;
 
 import com.pulsehr.common.model.BaseAuditableEntity;
+import com.pulsehr.tenant.context.TenantContext;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SequenceGenerator;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -31,14 +34,24 @@ import java.util.Objects;
  * </ul>
  */
 @Entity
-@Table(name = "shifts")
+@Table(
+        name = "shifts",
+        uniqueConstraints = @UniqueConstraint(
+                name = "uq_shifts_tenant_code",
+                columnNames = {"tenant_id", "code"}
+        )
+)
 public class Shift extends BaseAuditableEntity {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "shift_seq_gen")
+    @SequenceGenerator(name = "shift_seq_gen", sequenceName = "shift_seq", allocationSize = 50)
     private Long id;
 
-    @Column(name = "code", nullable = false, unique = true, length = 32)
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId;
+
+    @Column(name = "code", nullable = false, length = 32)
     private String code;
 
     @Column(name = "name", nullable = false, length = 100)
@@ -70,10 +83,22 @@ public class Shift extends BaseAuditableEntity {
                  LocalTime endTime,
                  int gracePeriodMinutes,
                  String timezone) {
+        this(id, TenantContext.currentTenantId(), code, name, startTime, endTime, gracePeriodMinutes, timezone);
+    }
+
+    public Shift(Long id,
+                 Long tenantId,
+                 String code,
+                 String name,
+                 LocalTime startTime,
+                 LocalTime endTime,
+                 int gracePeriodMinutes,
+                 String timezone) {
         if (gracePeriodMinutes < 0) {
             throw new IllegalArgumentException("gracePeriodMinutes must not be negative");
         }
         this.id = id;
+        this.tenantId = Objects.requireNonNull(tenantId, "tenantId must not be null");
         this.code = Objects.requireNonNull(code, "code must not be null");
         this.name = Objects.requireNonNull(name, "name must not be null");
         this.startTime = Objects.requireNonNull(startTime, "startTime must not be null");
@@ -116,6 +141,10 @@ public class Shift extends BaseAuditableEntity {
 
     public Long getId() {
         return id;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
     }
 
     public String getCode() {

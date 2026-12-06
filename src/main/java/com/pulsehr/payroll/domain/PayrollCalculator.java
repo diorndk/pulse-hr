@@ -1,47 +1,63 @@
 package com.pulsehr.payroll.domain;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pulsehr.attendance.domain.AttendanceRecord;
+import com.pulsehr.common.exception.BusinessRuleViolationException;
 import com.pulsehr.employee.domain.Employee;
+import com.pulsehr.tenant.feature.FeatureKey;
+import com.pulsehr.tenant.feature.TenantFeatureContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 /**
- * Pure, Stateless, Thread-Safe Payroll Calculation Engine.
- *
- * <p><b>TEACHING NOTES (Concurrency + Financial Precision):</b>
- * <ol>
- *   <li><b>Lock-Free Thread Safety melalui Statelessness & Immutability:</b>
- *       Class ini TIDAK punya field mutable sama sekali! Semua variabel lokal hidup di stack
- *       masing-masing thread, dan {@link BigDecimal} bersifat immutable. Artinya 100 thread bisa
- *       memanggil {@link #calculate(Long, Employee, List)} bersamaan dengan <b>ZERO synchronization
- *       overhead & ZERO race condition</b>!</li>
- *   <li><b>Keakuratan Finansial ({@link BigDecimal} + {@link RoundingMode#HALF_UP}):</b>
- *       Semua pembagian wajib menentukan scale & {@link RoundingMode}; jika tidak, Java akan
- *       melempar {@code ArithmeticException: Non-terminating decimal expansion} (mis. 10 / 3)!</li>
- * </ol>
+ * Pure, stateless, thread-safe Payroll Calculation Engine with tenant-pluggable
+ * custom formula allowances and tax strategies.
  */
 @Component
 public class PayrollCalculator {
 
-    private static final BigDecimal WORKING_HOURS_PER_MONTH = new BigDecimal("173"); // Standar Depnaker RI
+    private static final BigDecimal WORKING_HOURS_PER_MONTH = new BigDecimal("173");
     private static final BigDecimal MINUTES_PER_HOUR = new BigDecimal("60");
     private static final BigDecimal OVERTIME_MULTIPLIER = new BigDecimal("1.5");
-    private static final int STANDARD_WORKDAY_MINUTES = 540; // 9 jam (termasuk 1 jam istirahat)
+    private static final int STANDARD_WORKDAY_MINUTES = 540;
 
-    // Tier pajak progresif bulanan (disederhanakan dari PPh21 untuk kejelasan belajar)
     private static final BigDecimal TIER_1_LIMIT = new BigDecimal("5000000.00");
     private static final BigDecimal TIER_2_LIMIT = new BigDecimal("20000000.00");
     private static final BigDecimal RATE_TIER_1 = new BigDecimal("0.05");
     private static final BigDecimal RATE_TIER_2 = new BigDecimal("0.15");
     private static final BigDecimal RATE_TIER_3 = new BigDecimal("0.25");
 
-    /**
-     * Menghitung slip gaji 1 karyawan dari gaji pokok + daftar absensinya selama 1 bulan.
-     */
+    private static final Logger log = LoggerFactory.getLogger(PayrollCalculator.class);
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    private final SafeFormulaEvaluator formulaEvaluator;
+
+    public PayrollCalculator() {
+        this(new SafeFormulaEvaluator());
+    }
+
+    @Autowired
+    public PayrollCalculator(SafeFormulaEvaluator formulaEvaluator) {
+        this.formulaEvaluator = formulaEvaluator;
+    }
+
     public PayrollItem calculate(Long payrollRunId, Employee employee, List<AttendanceRecord> records) {
+        return calculate(payrollRunId, employee, records, TenantFeatureContext.defaultContext(employee.getTenantId()));
+    }
+
+    public PayrollItem calculate(Long payrollRunId,
+                                 Employee employee,
+                                 List<AttendanceRecord> records,
+                                 TenantFeatureContext tenantFeatures) {
         BigDecimal baseSalary = employee.getBaseMonthlySalary();
         if (baseSalary.compareTo(BigDecimal.ZERO) < 0) {
             throw new IllegalArgumentException("Base salary cannot be negative for employee " + employee.getId());
@@ -59,10 +75,6 @@ public class PayrollCalculator {
             }
         }
 
-        // TEACHING NOTE (Financial Precision — "Multiply First, Divide Last!"):
-        // Jangan membulatkan tarif per menit terlalu dini (`hourlyRate / 60` dengan scale 4),
-        // karena 100_000 / 60 = 1666.6667 -> saat dikali 120 menit * 1.5 hasilnya meleset Rp 0.01 (300000.01)!
-        // Kalikan pembilang dulu, lalu bagi sekali dengan (173 * 60) dan bulatkan HANYA di hasil akhir!
         BigDecimal totalWorkingMinutesPerMonth = WORKING_HOURS_PER_MONTH.multiply(MINUTES_PER_HOUR);
 
         BigDecimal lateDeduction = baseSalary
@@ -74,12 +86,17 @@ public class PayrollCalculator {
                 .multiply(OVERTIME_MULTIPLIER)
                 .divide(totalWorkingMinutesPerMonth, 2, RoundingMode.HALF_UP);
 
+        BigDecimal customAllowance = evaluateTenantCustomAllowance(
+                tenantFeatures, baseSalary, workedDays, totalLateMinutes, overtimePay
+        );
+
         BigDecimal grossIncome = baseSalary
                 .add(overtimePay)
+                .add(customAllowance)
                 .subtract(lateDeduction)
                 .max(BigDecimal.ZERO);
 
-        BigDecimal taxDeduction = calculateProgressiveTax(grossIncome);
+        BigDecimal taxDeduction = calculateTenantTax(grossIncome, tenantFeatures);
         BigDecimal netSalary = grossIncome.subtract(taxDeduction).max(BigDecimal.ZERO)
                 .setScale(2, RoundingMode.HALF_UP);
 
@@ -90,20 +107,12 @@ public class PayrollCalculator {
                 workedDays,
                 totalLateMinutes,
                 lateDeduction,
-                overtimePay,
+                overtimePay.add(customAllowance).setScale(2, RoundingMode.HALF_UP),
                 taxDeduction,
                 netSalary
         );
     }
 
-    /**
-     * Perhitungan pajak progresif berjenjang (tiered brackets):
-     * <ul>
-     *   <li>0 .. 5 jt       : 5%</li>
-     *   <li>5 jt .. 20 jt   : 15%</li>
-     *   <li>&gt; 20 jt      : 25%</li>
-     * </ul>
-     */
     public BigDecimal calculateProgressiveTax(BigDecimal grossMonthlyIncome) {
         if (grossMonthlyIncome.compareTo(BigDecimal.ZERO) <= 0) {
             return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
@@ -125,5 +134,55 @@ public class PayrollCalculator {
         }
 
         return tax.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private BigDecimal evaluateTenantCustomAllowance(TenantFeatureContext tenantFeatures,
+                                                     BigDecimal baseSalary,
+                                                     int workedDays,
+                                                     int totalLateMinutes,
+                                                     BigDecimal overtimePay) {
+        if (tenantFeatures == null || !tenantFeatures.isFeatureEnabled(FeatureKey.CUSTOM_PAYROLL_FORMULA, false)) {
+            return BigDecimal.ZERO;
+        }
+        Optional<String> configJson = tenantFeatures.getFeatureConfigJson(FeatureKey.CUSTOM_PAYROLL_FORMULA);
+        if (configJson.isEmpty()) {
+            return BigDecimal.ZERO;
+        }
+        try {
+            String formula = OBJECT_MAPPER.readTree(configJson.get()).path("formula").asText("");
+            if (formula.isBlank()) {
+                return BigDecimal.ZERO;
+            }
+            return formulaEvaluator.evaluate(formula, Map.of(
+                    "baseSalary", baseSalary.doubleValue(),
+                    "workedDays", workedDays,
+                    "totalLateMinutes", totalLateMinutes,
+                    "overtimePay", overtimePay.doubleValue()
+            )).max(BigDecimal.ZERO);
+        } catch (BusinessRuleViolationException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            log.warn("Invalid CUSTOM_PAYROLL_FORMULA JSON config for tenantId={}: {}",
+                    tenantFeatures.tenantId(), ex.getMessage());
+            return BigDecimal.ZERO;
+        }
+    }
+
+    private BigDecimal calculateTenantTax(BigDecimal grossIncome, TenantFeatureContext tenantFeatures) {
+        if (tenantFeatures != null && tenantFeatures.isFeatureEnabled(FeatureKey.PAYROLL_FLAT_TAX, false)) {
+            Optional<String> configJson = tenantFeatures.getFeatureConfigJson(FeatureKey.PAYROLL_FLAT_TAX);
+            if (configJson.isPresent()) {
+                try {
+                    JsonNode node = OBJECT_MAPPER.readTree(configJson.get());
+                    double flatRate = node.path("rate").asDouble(0.10);
+                    return grossIncome.multiply(BigDecimal.valueOf(flatRate))
+                            .setScale(2, RoundingMode.HALF_UP);
+                } catch (Exception ex) {
+                    log.warn("Invalid PAYROLL_FLAT_TAX JSON config for tenantId={}; using progressive tax: {}",
+                            tenantFeatures.tenantId(), ex.getMessage());
+                }
+            }
+        }
+        return calculateProgressiveTax(grossIncome);
     }
 }

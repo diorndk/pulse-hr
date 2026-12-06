@@ -3,6 +3,7 @@ package com.pulsehr.attendance.domain;
 import com.pulsehr.common.exception.BusinessRuleViolationException;
 import com.pulsehr.common.exception.ErrorCode;
 import com.pulsehr.common.model.BaseAuditableEntity;
+import com.pulsehr.tenant.context.TenantContext;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -10,6 +11,7 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SequenceGenerator;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 
@@ -43,16 +45,20 @@ import java.util.Objects;
 @Entity
 @Table(
         name = "attendance_records",
-        uniqueConstraints = @UniqueConstraint(
-                name = "uq_attendance_employee_work_date",
-                columnNames = {"employee_id", "work_date"}
-        )
+        uniqueConstraints = {
+                @UniqueConstraint(name = "uq_attendance_tenant_emp_date", columnNames = {"tenant_id", "employee_id", "work_date"}),
+                @UniqueConstraint(name = "uq_attendance_tenant_idem", columnNames = {"tenant_id", "idempotency_key"})
+        }
 )
 public class AttendanceRecord extends BaseAuditableEntity {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "attendance_record_seq_gen")
+    @SequenceGenerator(name = "attendance_record_seq_gen", sequenceName = "attendance_record_seq", allocationSize = 50)
     private Long id;
+
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId;
 
     @Column(name = "employee_id", nullable = false)
     private Long employeeId;
@@ -65,6 +71,15 @@ public class AttendanceRecord extends BaseAuditableEntity {
 
     @Column(name = "clock_out_at")
     private Instant clockOutAt;
+
+    @Column(name = "break_out_at")
+    private Instant breakOutAt;
+
+    @Column(name = "break_in_at")
+    private Instant breakInAt;
+
+    @Column(name = "break_duration_minutes", nullable = false)
+    private int breakDurationMinutes;
 
     @Column(name = "clock_in_latitude", nullable = false)
     private double clockInLatitude;
@@ -88,13 +103,14 @@ public class AttendanceRecord extends BaseAuditableEntity {
     @Column(name = "work_duration_minutes")
     private Integer workDurationMinutes;
 
-    @Column(name = "idempotency_key", unique = true, length = 100)
+    @Column(name = "idempotency_key", length = 100)
     private String idempotencyKey;
 
     protected AttendanceRecord() {
     }
 
-    private AttendanceRecord(Long employeeId,
+    private AttendanceRecord(Long tenantId,
+                             Long employeeId,
                              LocalDate workDate,
                              Instant clockInAt,
                              double clockInLatitude,
@@ -102,6 +118,7 @@ public class AttendanceRecord extends BaseAuditableEntity {
                              AttendanceStatus status,
                              int lateMinutes,
                              String idempotencyKey) {
+        this.tenantId = Objects.requireNonNull(tenantId, "tenantId must not be null");
         this.employeeId = Objects.requireNonNull(employeeId, "employeeId must not be null");
         this.workDate = Objects.requireNonNull(workDate, "workDate must not be null");
         this.clockInAt = Objects.requireNonNull(clockInAt, "clockInAt must not be null");
@@ -130,7 +147,30 @@ public class AttendanceRecord extends BaseAuditableEntity {
                                            AttendanceStatus initialStatus,
                                            int lateMinutes,
                                            String idempotencyKey) {
+        return clockIn(
+                TenantContext.currentTenantId(),
+                employeeId,
+                workDate,
+                clockInAt,
+                latitude,
+                longitude,
+                initialStatus,
+                lateMinutes,
+                idempotencyKey
+        );
+    }
+
+    public static AttendanceRecord clockIn(Long tenantId,
+                                           Long employeeId,
+                                           LocalDate workDate,
+                                           Instant clockInAt,
+                                           double latitude,
+                                           double longitude,
+                                           AttendanceStatus initialStatus,
+                                           int lateMinutes,
+                                           String idempotencyKey) {
         return new AttendanceRecord(
+                tenantId,
                 employeeId,
                 workDate,
                 clockInAt,
@@ -150,6 +190,55 @@ public class AttendanceRecord extends BaseAuditableEntity {
      *   <li>Menghitung {@code workDurationMinutes} secara konsisten di dalam aggregate.</li>
      * </ol>
      */
+    public void breakOut(Instant breakOutAt) {
+        Objects.requireNonNull(breakOutAt, "breakOutAt must not be null");
+        if (this.clockOutAt != null) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.ALREADY_CLOCKED_OUT,
+                    "Employee " + employeeId + " has already clocked out on " + workDate
+            );
+        }
+        if (this.breakOutAt != null) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.INVALID_PUNCH_TRANSITION,
+                    "Employee " + employeeId + " has already started break on " + workDate
+            );
+        }
+        if (breakOutAt.isBefore(this.clockInAt)) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.INVALID_PUNCH_TRANSITION,
+                    "Break-out time cannot be before clock-in time"
+            );
+        }
+        this.breakOutAt = breakOutAt;
+        this.status = AttendanceStatus.ON_BREAK;
+    }
+
+    public void breakIn(Instant breakInAt) {
+        Objects.requireNonNull(breakInAt, "breakInAt must not be null");
+        if (this.breakOutAt == null) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.INVALID_PUNCH_TRANSITION,
+                    "Employee " + employeeId + " must break-out before break-in on " + workDate
+            );
+        }
+        if (this.breakInAt != null) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.INVALID_PUNCH_TRANSITION,
+                    "Employee " + employeeId + " has already returned from break on " + workDate
+            );
+        }
+        if (breakInAt.isBefore(this.breakOutAt)) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.INVALID_PUNCH_TRANSITION,
+                    "Break-in time cannot be before break-out time"
+            );
+        }
+        this.breakInAt = breakInAt;
+        this.breakDurationMinutes = (int) Duration.between(this.breakOutAt, breakInAt).toMinutes();
+        this.status = this.lateMinutes > 0 ? AttendanceStatus.LATE : AttendanceStatus.ON_TIME;
+    }
+
     public void clockOut(Instant clockOutAt, double latitude, double longitude) {
         Objects.requireNonNull(clockOutAt, "clockOutAt must not be null");
 
@@ -157,6 +246,13 @@ public class AttendanceRecord extends BaseAuditableEntity {
             throw new BusinessRuleViolationException(
                     ErrorCode.ALREADY_CLOCKED_OUT,
                     "Employee " + employeeId + " has already clocked out on " + workDate
+            );
+        }
+
+        if (this.breakOutAt != null && this.breakInAt == null) {
+            throw new BusinessRuleViolationException(
+                    ErrorCode.INVALID_PUNCH_TRANSITION,
+                    "Employee " + employeeId + " must break-in before clocking out on " + workDate
             );
         }
 
@@ -170,7 +266,8 @@ public class AttendanceRecord extends BaseAuditableEntity {
         this.clockOutAt = clockOutAt;
         this.clockOutLatitude = latitude;
         this.clockOutLongitude = longitude;
-        this.workDurationMinutes = (int) Duration.between(this.clockInAt, clockOutAt).toMinutes();
+        int totalMinutes = (int) Duration.between(this.clockInAt, clockOutAt).toMinutes();
+        this.workDurationMinutes = Math.max(0, totalMinutes - this.breakDurationMinutes);
 
         if (this.status == AttendanceStatus.ON_TIME) {
             this.status = AttendanceStatus.COMPLETED;
@@ -183,6 +280,10 @@ public class AttendanceRecord extends BaseAuditableEntity {
 
     public Long getId() {
         return id;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
     }
 
     public Long getEmployeeId() {
@@ -199,6 +300,18 @@ public class AttendanceRecord extends BaseAuditableEntity {
 
     public Instant getClockOutAt() {
         return clockOutAt;
+    }
+
+    public Instant getBreakOutAt() {
+        return breakOutAt;
+    }
+
+    public Instant getBreakInAt() {
+        return breakInAt;
+    }
+
+    public int getBreakDurationMinutes() {
+        return breakDurationMinutes;
     }
 
     public double getClockInLatitude() {

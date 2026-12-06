@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -93,7 +94,21 @@ public class GlobalExceptionHandler {
                 "Resource conflict detected. The operation may have already been processed."
         );
         problem.setTitle("DATA_CONFLICT");
-        problem.setProperty("errorCode", ErrorCode.ALREADY_CLOCKED_IN.getCode());
+        problem.setProperty("errorCode", ErrorCode.DATA_CONFLICT.getCode());
+        problem.setProperty("timestamp", Instant.now());
+        return problem;
+    }
+
+    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+    public ProblemDetail handleOptimisticLockingFailure(ObjectOptimisticLockingFailureException ex) {
+        log.warn("Optimistic lock conflict detected: {}", ex.getMessage());
+
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.CONFLICT,
+                "The resource was modified concurrently by another request. Please retry."
+        );
+        problem.setTitle("CONCURRENT_MODIFICATION");
+        problem.setProperty("errorCode", ErrorCode.CONCURRENT_MODIFICATION.getCode());
         problem.setProperty("timestamp", Instant.now());
         return problem;
     }

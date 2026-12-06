@@ -5,11 +5,7 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 
-/**
- * Request DTO untuk operasi Clock-Out.
- */
 public record ClockOutRequest(
-        @NotNull(message = "employeeId is required")
         @Positive(message = "employeeId must be positive")
         Long employeeId,
 

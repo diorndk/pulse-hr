@@ -4,6 +4,8 @@ import com.pulsehr.attendance.api.dto.AttendanceResponse;
 import com.pulsehr.attendance.api.dto.ClockInRequest;
 import com.pulsehr.attendance.api.dto.ClockOutRequest;
 import com.pulsehr.attendance.service.AttendanceService;
+import com.pulsehr.common.security.ClientIpResolver;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
@@ -21,55 +23,54 @@ import java.time.LocalDate;
 import java.util.List;
 
 /**
- * REST Controller untuk endpoint Attendance.
- *
- * <p><b>TEACHING NOTE (Thin Controller Principle):</b>
- * Controller HANYA bertanggung jawab atas HTTP concern: routing, parsing request/header,
- * memicu {@code @Valid}, mendelegasikan ke Service, dan mengembalikan HTTP status code yang tepat.
- * ZERO business logic di sini!
- *
- * <p><b>API Versioning:</b>
- * Selalu gunakan prefix versi ({@code /api/v1/...}) sejak hari pertama agar saat di Hari 4 kita
- * menambahkan endpoint async ({@code /api/v2/attendance/clock-in} -> 202 Accepted via Kafka),
- * client lama tidak pecah.
+ * REST Controller for synchronous strong-consistency Attendance operations (V1).
  */
 @RestController
 @RequestMapping("/api/v1/attendance")
 public class AttendanceController {
 
     private final AttendanceService attendanceService;
+    private final ClientIpResolver clientIpResolver;
 
-    public AttendanceController(AttendanceService attendanceService) {
+    public AttendanceController(AttendanceService attendanceService, ClientIpResolver clientIpResolver) {
         this.attendanceService = attendanceService;
+        this.clientIpResolver = clientIpResolver;
     }
 
-    /**
-     * Endpoint Clock-In karyawan.
-     * Mendukung header opsional {@code Idempotency-Key} untuk mencegah duplikasi saat client retry.
-     */
     @PostMapping("/clock-in")
     public ResponseEntity<AttendanceResponse> clockIn(
             @Valid @RequestBody ClockInRequest request,
-            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            HttpServletRequest servletRequest
     ) {
-        AttendanceResponse response = attendanceService.clockIn(request, idempotencyKey);
+        String clientIp = clientIpResolver.resolve(servletRequest);
+        AttendanceResponse response = attendanceService.clockIn(request, idempotencyKey, clientIp);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
-    /**
-     * Endpoint Clock-Out karyawan.
-     */
-    @PostMapping("/clock-out")
-    public ResponseEntity<AttendanceResponse> clockOut(
-            @Valid @RequestBody ClockOutRequest request
-    ) {
-        AttendanceResponse response = attendanceService.clockOut(request);
-        return ResponseEntity.ok(response);
+    @PostMapping("/break-out")
+    public ResponseEntity<AttendanceResponse> breakOut(@Valid @RequestBody ClockOutRequest request) {
+        return ResponseEntity.ok(attendanceService.breakOut(request));
     }
 
-    /**
-     * Endpoint melihat riwayat absensi karyawan dalam rentang tanggal.
-     */
+    @PostMapping("/break-in")
+    public ResponseEntity<AttendanceResponse> breakIn(@Valid @RequestBody ClockOutRequest request) {
+        return ResponseEntity.ok(attendanceService.breakIn(request));
+    }
+
+    @PostMapping("/clock-out")
+    public ResponseEntity<AttendanceResponse> clockOut(@Valid @RequestBody ClockOutRequest request) {
+        return ResponseEntity.ok(attendanceService.clockOut(request));
+    }
+
+    @GetMapping("/me")
+    public ResponseEntity<List<AttendanceResponse>> getMyHistory(
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate
+    ) {
+        return ResponseEntity.ok(attendanceService.getHistory(null, startDate, endDate));
+    }
+
     @GetMapping("/employees/{employeeId}")
     public ResponseEntity<List<AttendanceResponse>> getHistory(
             @PathVariable Long employeeId,

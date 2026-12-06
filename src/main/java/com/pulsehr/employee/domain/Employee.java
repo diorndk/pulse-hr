@@ -1,6 +1,7 @@
 package com.pulsehr.employee.domain;
 
 import com.pulsehr.common.model.BaseAuditableEntity;
+import com.pulsehr.tenant.context.TenantContext;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -11,7 +12,11 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
+import jakarta.persistence.SequenceGenerator;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.math.BigDecimal;
 import java.util.Objects;
@@ -34,20 +39,30 @@ import java.util.Objects;
  * </ol>
  */
 @Entity
-@Table(name = "employees")
+@Table(
+        name = "employees",
+        uniqueConstraints = {
+                @UniqueConstraint(name = "uq_employees_tenant_code", columnNames = {"tenant_id", "employee_code"}),
+                @UniqueConstraint(name = "uq_employees_tenant_email", columnNames = {"tenant_id", "email"})
+        }
+)
 public class Employee extends BaseAuditableEntity {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "employee_seq_gen")
+    @SequenceGenerator(name = "employee_seq_gen", sequenceName = "employee_seq", allocationSize = 50)
     private Long id;
 
-    @Column(name = "employee_code", nullable = false, unique = true, length = 32)
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId;
+
+    @Column(name = "employee_code", nullable = false, length = 32)
     private String employeeCode;
 
     @Column(name = "full_name", nullable = false, length = 150)
     private String fullName;
 
-    @Column(name = "email", nullable = false, unique = true, length = 150)
+    @Column(name = "email", nullable = false, length = 150)
     private String email;
 
     @Enumerated(EnumType.STRING)
@@ -61,6 +76,16 @@ public class Employee extends BaseAuditableEntity {
     @Column(name = "base_monthly_salary", nullable = false, precision = 15, scale = 2)
     private BigDecimal baseMonthlySalary;
 
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "custom_attributes", nullable = false)
+    private String customAttributesJson = "{}";
+
+    @Column(name = "idp_subject", length = 128)
+    private String idpSubject;
+
+    @Column(name = "wfh_eligible", nullable = false)
+    private boolean wfhEligible;
+
     protected Employee() {
     }
 
@@ -71,13 +96,43 @@ public class Employee extends BaseAuditableEntity {
                     EmployeeStatus status,
                     Shift shift,
                     BigDecimal baseMonthlySalary) {
+        this(id, TenantContext.currentTenantId(), employeeCode, fullName, email, status, shift, baseMonthlySalary, "{}", null, false);
+    }
+
+    public Employee(Long id,
+                    Long tenantId,
+                    String employeeCode,
+                    String fullName,
+                    String email,
+                    EmployeeStatus status,
+                    Shift shift,
+                    BigDecimal baseMonthlySalary,
+                    String customAttributesJson) {
+        this(id, tenantId, employeeCode, fullName, email, status, shift, baseMonthlySalary, customAttributesJson, null, false);
+    }
+
+    public Employee(Long id,
+                    Long tenantId,
+                    String employeeCode,
+                    String fullName,
+                    String email,
+                    EmployeeStatus status,
+                    Shift shift,
+                    BigDecimal baseMonthlySalary,
+                    String customAttributesJson,
+                    String idpSubject,
+                    boolean wfhEligible) {
         this.id = id;
+        this.tenantId = Objects.requireNonNull(tenantId, "tenantId must not be null");
         this.employeeCode = Objects.requireNonNull(employeeCode, "employeeCode must not be null");
         this.fullName = Objects.requireNonNull(fullName, "fullName must not be null");
         this.email = Objects.requireNonNull(email, "email must not be null");
         this.status = Objects.requireNonNull(status, "status must not be null");
         this.shift = Objects.requireNonNull(shift, "shift must not be null");
         this.baseMonthlySalary = Objects.requireNonNull(baseMonthlySalary, "baseMonthlySalary must not be null");
+        this.customAttributesJson = (customAttributesJson == null || customAttributesJson.isBlank()) ? "{}" : customAttributesJson;
+        this.idpSubject = normalizeNullable(idpSubject);
+        this.wfhEligible = wfhEligible;
     }
 
     /**
@@ -88,8 +143,52 @@ public class Employee extends BaseAuditableEntity {
         return this.status == EmployeeStatus.ACTIVE;
     }
 
+    /**
+     * Server-side WFH authorization check: controlled exclusively by HR via {@code wfhEligible}
+     * or HR-managed {@code remoteEligible} custom attribute — never by client request payload.
+     */
+    public boolean isWfhAuthorized() {
+        if (this.wfhEligible) {
+            return true;
+        }
+        return this.customAttributesJson != null
+                && this.customAttributesJson.replace(" ", "").contains("\"remoteEligible\":true");
+    }
+
+    public void updateProfile(String fullName,
+                              String email,
+                              Shift shift,
+                              BigDecimal baseMonthlySalary,
+                              String customAttributesJson) {
+        updateProfile(fullName, email, shift, baseMonthlySalary, customAttributesJson, this.idpSubject, this.wfhEligible);
+    }
+
+    public void updateProfile(String fullName,
+                              String email,
+                              Shift shift,
+                              BigDecimal baseMonthlySalary,
+                              String customAttributesJson,
+                              String idpSubject,
+                               boolean wfhEligible) {
+        this.fullName = Objects.requireNonNull(fullName, "fullName must not be null");
+        this.email = Objects.requireNonNull(email, "email must not be null");
+        this.shift = Objects.requireNonNull(shift, "shift must not be null");
+        this.baseMonthlySalary = Objects.requireNonNull(baseMonthlySalary, "baseMonthlySalary must not be null");
+        updateCustomAttributesJson(customAttributesJson);
+        this.idpSubject = normalizeNullable(idpSubject);
+        this.wfhEligible = wfhEligible;
+    }
+
+    public void deactivate() {
+        this.status = EmployeeStatus.TERMINATED;
+    }
+
     public Long getId() {
         return id;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
     }
 
     public String getEmployeeCode() {
@@ -114,5 +213,25 @@ public class Employee extends BaseAuditableEntity {
 
     public BigDecimal getBaseMonthlySalary() {
         return baseMonthlySalary;
+    }
+
+    public String getCustomAttributesJson() {
+        return customAttributesJson;
+    }
+
+    public String getIdpSubject() {
+        return idpSubject;
+    }
+
+    public boolean isWfhEligible() {
+        return wfhEligible;
+    }
+
+    public void updateCustomAttributesJson(String customAttributesJson) {
+        this.customAttributesJson = (customAttributesJson == null || customAttributesJson.isBlank()) ? "{}" : customAttributesJson;
+    }
+
+    private static String normalizeNullable(String raw) {
+        return (raw == null || raw.isBlank()) ? null : raw.trim();
     }
 }

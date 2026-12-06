@@ -1,0 +1,148 @@
+{
+  "title": "PulseHR — JVM, GC, Concurrency & Load Lab",
+  "uid": "pulsehr-jvm-lab",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HTTP Throughput (RPS) per Instance",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (instance, status) (rate(http_server_requests_seconds_count{uri!~\"/actuator.*\"}[30s]))",
+          "legendFormat": "{{instance}} [{{status}}]"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "HTTP Latency — Average & Max (ms)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "1000 * sum by (uri) (rate(http_server_requests_seconds_sum{uri!~\"/actuator.*\"}[30s])) / sum by (uri) (rate(http_server_requests_seconds_count{uri!~\"/actuator.*\"}[30s]))",
+          "legendFormat": "avg {{uri}}"
+        },
+        {
+          "expr": "1000 * max by (uri) (http_server_requests_seconds_max{uri!~\"/actuator.*\"})",
+          "legendFormat": "max {{uri}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "JVM Heap Memory Used vs Max (per Instance)",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (instance) (jvm_memory_used_bytes{area=\"heap\"})",
+          "legendFormat": "{{instance}} heap used"
+        },
+        {
+          "expr": "sum by (instance) (jvm_memory_max_bytes{area=\"heap\"})",
+          "legendFormat": "{{instance}} heap max"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "JVM GC Pause Time & Allocation Rate",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "1000 * rate(jvm_gc_pause_seconds_sum[30s])",
+          "legendFormat": "{{instance}} GC pause ms/s ({{action}})"
+        },
+        {
+          "expr": "1000 * jvm_gc_pause_seconds_max",
+          "legendFormat": "{{instance}} max pause ms ({{cause}})"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HikariCP Connection Pool (Active / Pending / Idle)",
+      "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "hikaricp_connections_active",
+          "legendFormat": "{{instance}} active"
+        },
+        {
+          "expr": "hikaricp_connections_pending",
+          "legendFormat": "{{instance}} PENDING (bottleneck!)"
+        },
+        {
+          "expr": "hikaricp_connections_idle",
+          "legendFormat": "{{instance}} idle"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "JVM CPU Usage & Live Threads",
+      "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "100 * process_cpu_usage",
+          "legendFormat": "{{instance}} CPU %"
+        },
+        {
+          "expr": "jvm_threads_live_threads",
+          "legendFormat": "{{instance}} live threads"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "JVM Heap Allocation Rate (Bytes/sec)",
+      "gridPos": { "x": 0, "y": 24, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "rate(jvm_gc_memory_allocated_bytes_total[30s])",
+          "legendFormat": "{{instance}} alloc/sec"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "Bps" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Resilience4j Circuit Breaker State (0=CLOSED, 1=OPEN)",
+      "gridPos": { "x": 12, "y": 24, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "resilience4j_circuitbreaker_state{state=\"open\"}",
+          "legendFormat": "{{instance}} {{name}} OPEN"
+        },
+        {
+          "expr": "resilience4j_circuitbreaker_state{state=\"half_open\"}",
+          "legendFormat": "{{instance}} {{name}} HALF_OPEN"
+        }
+      ]
+    }
+  ]
+}

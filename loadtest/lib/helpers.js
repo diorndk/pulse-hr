@@ -18,9 +18,13 @@
  *      TETAPI kamu tetap bisa menulis kode synchronous linear yang mudah dibaca & di-debug stack trace-nya!
  */
 
+import http from 'k6/http';
 import { Counter, Rate, Trend } from 'k6/metrics';
 
-export const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+export const BASE_URL = __ENV.BASE_URL || 'http://localhost:8088';
+export const KEYCLOAK_TOKEN_URL =
+  __ENV.KEYCLOAK_TOKEN_URL || 'http://localhost:8180/realms/pulsehr/protocol/openid-connect/token';
+export const KEYCLOAK_CLIENT_ID = __ENV.KEYCLOAK_CLIENT_ID || 'pulsehr-postman';
 
 // Custom business metrics untuk membedakan latensi & error bisnis vs error sistem (5xx)
 export const clockInLatencyMs = new Trend('pulsehr_clockin_latency_ms', true);
@@ -29,16 +33,40 @@ export const rateLimitedCounter = new Counter('pulsehr_rate_limited_total');
 export const conflictCounter = new Counter('pulsehr_conflict_total');
 
 /**
- * Menghasilkan header standar dengan Correlation ID (untuk tracing di log Spring Boot)
- * dan Idempotency-Key yang unik per percobaan.
+ * Mengambil RS256 JWT access token dari Keycloak via Direct Access Grant.
  */
-export function buildHeaders(idempotencyKey = null, correlationPrefix = 'k6') {
+export function fetchKeycloakToken(username, password = 'password123') {
+  const res = http.post(
+    KEYCLOAK_TOKEN_URL,
+    {
+      grant_type: 'password',
+      client_id: KEYCLOAK_CLIENT_ID,
+      username,
+      password,
+    },
+    { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
+  );
+
+  if (res.status !== 200) {
+    throw new Error(`Keycloak login failed for user=${username}: status=${res.status} body=${res.body}`);
+  }
+  return res.json('access_token');
+}
+
+/**
+ * Menghasilkan header standar dengan Correlation ID (untuk tracing di log Spring Boot),
+ * opsional Bearer JWT token, dan Idempotency-Key yang unik per percobaan.
+ */
+export function buildHeaders(idempotencyKey = null, correlationPrefix = 'k6', bearerToken = null) {
   const headers = {
     'Content-Type': 'application/json',
     'X-Correlation-Id': `${correlationPrefix}-${__VU}-${__ITER}-${Date.now()}`,
   };
   if (idempotencyKey) {
     headers['Idempotency-Key'] = idempotencyKey;
+  }
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
   }
   return headers;
 }

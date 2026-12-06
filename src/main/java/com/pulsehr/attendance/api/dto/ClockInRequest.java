@@ -6,18 +6,13 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 
 /**
- * Request DTO untuk operasi Clock-In.
+ * Request DTO for Clock-In / Punch operations.
  *
- * <p><b>TEACHING NOTE (Never Expose JPA Entity Directly in API!):</b>
- * Memisahkan DTO dari JPA Entity mencegah:
- * <ul>
- *   <li><b>Mass Assignment Vulnerability</b> (client memanipulasi field sensitif seperti {@code status} atau {@code lateMinutes}).</li>
- *   <li><b>Accidental Lazy Loading / Infinite JSON Recursion</b> saat Jackson men-serialize entity.</li>
- *   <li>Breaking API contract ketika struktur tabel database berubah.</li>
- * </ul>
+ * <p>Security hardening: {@code clientIp} and {@code wfh} are intentionally excluded from client
+ * input — IP is resolved from the TCP/reverse-proxy layer and WFH eligibility is read from the
+ * HR-controlled {@code Employee} profile on the server.
  */
 public record ClockInRequest(
-        @NotNull(message = "employeeId is required")
         @Positive(message = "employeeId must be positive")
         Long employeeId,
 

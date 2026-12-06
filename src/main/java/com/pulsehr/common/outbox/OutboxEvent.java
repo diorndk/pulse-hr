@@ -1,5 +1,6 @@
 package com.pulsehr.common.outbox;
 
+import com.pulsehr.tenant.context.TenantContext;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -7,33 +8,13 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SequenceGenerator;
 import jakarta.persistence.Table;
 
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 
-/**
- * Entity Transactional Outbox Pattern.
- *
- * <p><b>TEACHING NOTE (Solusi Dual-Write Problem di Distributed Systems):</b>
- * Jangan pernah menulis:
- * <pre>{@code
- * @Transactional
- * void completePayroll(...) {
- *     payrollRunRepository.save(run);     // 1. Tulis ke PostgreSQL
- *     kafkaTemplate.send("payroll", msg); // 2. Kirim ke Kafka <-- TIDAK ATOMIK!
- * }
- * }</pre>
- * Jika #2 gagal setelah #1 commit (atau #1 rollback setelah #2 terkirim), database dan Kafka
- * akan <b>tidak konsisten selamanya</b>!
- *
- * <p><b>Solusi Outbox Pattern:</b>
- * Simpan {@link OutboxEvent} ke tabel {@code outbox_events} <b>di dalam transaksi PostgreSQL yang sama</b>
- * dengan perubahan bisnis. Karena keduanya di 1 database, keduanya bersifat <b>100% ACID atomik</b>!
- * Lalu {@link OutboxRelayScheduler} (atau Debezium CDC di skala lebih besar) membaca baris {@code PENDING}
- * dan meneruskannya ke Kafka dengan jaminan <b>At-Least-Once Delivery</b>.
- */
 @Entity
 @Table(name = "outbox_events")
 public class OutboxEvent {
@@ -41,8 +22,12 @@ public class OutboxEvent {
     private static final int MAX_RETRIES = 5;
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "outbox_event_seq_gen")
+    @SequenceGenerator(name = "outbox_event_seq_gen", sequenceName = "outbox_event_seq", allocationSize = 50)
     private Long id;
+
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId;
 
     @Column(name = "event_id", nullable = false, unique = true, length = 64)
     private String eventId;
@@ -75,6 +60,12 @@ public class OutboxEvent {
     @Column(name = "last_error", length = 500)
     private String lastError;
 
+    @Column(name = "locked_at")
+    private Instant lockedAt;
+
+    @Column(name = "next_attempt_at")
+    private Instant nextAttemptAt;
+
     @Column(name = "published_at")
     private Instant publishedAt;
 
@@ -92,6 +83,7 @@ public class OutboxEvent {
                                       String payload,
                                       Instant now) {
         OutboxEvent event = new OutboxEvent();
+        event.tenantId = TenantContext.currentTenantId();
         event.eventId = UUID.randomUUID().toString();
         event.aggregateType = Objects.requireNonNull(aggregateType);
         event.aggregateId = Objects.requireNonNull(aggregateId);
@@ -102,27 +94,53 @@ public class OutboxEvent {
         event.status = OutboxEventStatus.PENDING;
         event.retryCount = 0;
         event.createdAt = Objects.requireNonNull(now);
+        event.nextAttemptAt = now;
         return event;
+    }
+
+    public void markProcessing(Instant now) {
+        this.status = OutboxEventStatus.PROCESSING;
+        this.lockedAt = now;
     }
 
     public void markPublished(Instant now) {
         this.status = OutboxEventStatus.PUBLISHED;
         this.publishedAt = now;
+        this.lockedAt = null;
+        this.nextAttemptAt = null;
         this.lastError = null;
     }
 
-    public void recordPublishFailure(String errorMessage) {
+    public void recordPublishFailure(String errorMessage, Instant now) {
         this.retryCount++;
+        this.lockedAt = null;
         this.lastError = errorMessage != null && errorMessage.length() > 500
                 ? errorMessage.substring(0, 500)
                 : errorMessage;
         if (this.retryCount >= MAX_RETRIES) {
             this.status = OutboxEventStatus.FAILED;
+            this.nextAttemptAt = null;
+        } else {
+            this.status = OutboxEventStatus.PENDING;
+            long backoffSeconds = Math.min(300L, 1L << this.retryCount);
+            this.nextAttemptAt = now.plusSeconds(backoffSeconds);
         }
     }
 
     public Long getId() {
         return id;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
+    }
+
+    public Instant getLockedAt() {
+        return lockedAt;
+    }
+
+    public Instant getNextAttemptAt() {
+        return nextAttemptAt;
     }
 
     public String getEventId() {

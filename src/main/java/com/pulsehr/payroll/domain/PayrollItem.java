@@ -1,6 +1,7 @@
 package com.pulsehr.payroll.domain;
 
 import com.pulsehr.common.model.BaseAuditableEntity;
+import com.pulsehr.tenant.context.TenantContext;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -8,6 +9,7 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SequenceGenerator;
 import jakarta.persistence.Table;
 
 import java.math.BigDecimal;
@@ -21,8 +23,12 @@ import java.util.Objects;
 public class PayrollItem extends BaseAuditableEntity {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "payroll_item_seq_gen")
+    @SequenceGenerator(name = "payroll_item_seq_gen", sequenceName = "payroll_item_seq", allocationSize = 50)
     private Long id;
+
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId;
 
     @Column(name = "payroll_run_id", nullable = false)
     private Long payrollRunId;
@@ -71,6 +77,7 @@ public class PayrollItem extends BaseAuditableEntity {
                                          BigDecimal taxDeduction,
                                          BigDecimal netSalary) {
         PayrollItem item = new PayrollItem();
+        item.tenantId = TenantContext.currentTenantId();
         item.payrollRunId = Objects.requireNonNull(payrollRunId);
         item.employeeId = Objects.requireNonNull(employeeId);
         item.baseSalary = Objects.requireNonNull(baseSalary);
@@ -93,6 +100,7 @@ public class PayrollItem extends BaseAuditableEntity {
                                      BigDecimal baseSalary,
                                      String errorMessage) {
         PayrollItem item = new PayrollItem();
+        item.tenantId = TenantContext.currentTenantId();
         item.payrollRunId = Objects.requireNonNull(payrollRunId);
         item.employeeId = Objects.requireNonNull(employeeId);
         item.baseSalary = baseSalary != null ? baseSalary : BigDecimal.ZERO;
@@ -111,6 +119,10 @@ public class PayrollItem extends BaseAuditableEntity {
 
     public Long getId() {
         return id;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
     }
 
     public Long getPayrollRunId() {

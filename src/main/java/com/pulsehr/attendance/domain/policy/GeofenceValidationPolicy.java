@@ -1,26 +1,31 @@
 package com.pulsehr.attendance.domain.policy;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pulsehr.common.config.AttendanceProperties;
 import com.pulsehr.common.exception.BusinessRuleViolationException;
 import com.pulsehr.common.exception.ErrorCode;
+import com.pulsehr.tenant.feature.FeatureKey;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
+import java.util.Optional;
+
 /**
- * Policy #3: Memvalidasi koordinat GPS karyawan berada dalam radius geofence kantor
- * menggunakan rumus <b>Haversine</b>.
+ * Policy #3: Validates GPS distance from the office using Haversine formula.
  *
- * <p><b>TEACHING NOTE (Pure Function & Testability):</b>
- * Perhatikan method {@link #calculateDistanceMeters(double, double, double, double)} bersifat
- * <b>stateless & pure</b> (input sama selalu menghasilkan output sama, tanpa side-effect).
- * Di sistem concurrent high-throughput, stateless component seperti ini 100% <b>thread-safe</b>
- * meskipun menjadi singleton Spring bean yang dipanggil 5.000 thread secara bersamaan!
+ * <p>Supports per-tenant coordinate &amp; radius overrides via {@code GEOFENCE_CHECK} feature config,
+ * and automatically honors {@code WFH_EXEMPTION} when enabled for the tenant.
  */
 @Component
 @Order(3)
 public class GeofenceValidationPolicy implements AttendanceValidationPolicy {
 
+    private static final Logger log = LoggerFactory.getLogger(GeofenceValidationPolicy.class);
     private static final double EARTH_RADIUS_METERS = 6_371_000.0;
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private final AttendanceProperties properties;
 
@@ -29,30 +34,47 @@ public class GeofenceValidationPolicy implements AttendanceValidationPolicy {
     }
 
     @Override
-    public void validate(ClockInContext context) {
-        double distanceMeters = calculateDistanceMeters(
-                properties.officeLatitude(),
-                properties.officeLongitude(),
-                context.latitude(),
-                context.longitude()
-        );
+    public Optional<FeatureKey> requiredFeature() {
+        return Optional.of(FeatureKey.GEOFENCE_CHECK);
+    }
 
-        if (distanceMeters > properties.allowedRadiusMeters()) {
+    @Override
+    public void validate(ClockInContext context) {
+        // WFH Exemption: if tenant enabled WFH_EXEMPTION and employee clocks in as WFH, skip geofence.
+        if (context.wfh() && context.tenantFeatures().isFeatureEnabled(FeatureKey.WFH_EXEMPTION, false)) {
+            return;
+        }
+
+        double officeLat = properties.officeLatitude();
+        double officeLon = properties.officeLongitude();
+        double maxRadius = properties.allowedRadiusMeters();
+
+        Optional<String> configJson = context.tenantFeatures().getFeatureConfigJson(FeatureKey.GEOFENCE_CHECK);
+        if (configJson.isPresent()) {
+            try {
+                JsonNode node = OBJECT_MAPPER.readTree(configJson.get());
+                officeLat = node.path("officeLatitude").asDouble(officeLat);
+                officeLon = node.path("officeLongitude").asDouble(officeLon);
+                maxRadius = node.path("allowedRadiusMeters").asDouble(maxRadius);
+            } catch (Exception ex) {
+                log.warn("Invalid GEOFENCE_CHECK JSON config for tenantId={}; using defaults: {}",
+                        context.tenantFeatures().tenantId(), ex.getMessage());
+            }
+        }
+
+        double distanceMeters = calculateDistanceMeters(officeLat, officeLon, context.latitude(), context.longitude());
+        if (distanceMeters > maxRadius) {
             throw new BusinessRuleViolationException(
                     ErrorCode.OUTSIDE_GEOFENCE,
                     String.format(
                             "Clock-in location is %.2f meters from office (max allowed: %.2f meters)",
                             distanceMeters,
-                            properties.allowedRadiusMeters()
+                            maxRadius
                     )
             );
         }
     }
 
-    /**
-     * Menghitung jarak garis lengkung permukaan bumi antara dua koordinat GPS (dalam meter)
-     * menggunakan Haversine formula.
-     */
     public double calculateDistanceMeters(double lat1, double lon1, double lat2, double lon2) {
         double dLat = Math.toRadians(lat2 - lat1);
         double dLon = Math.toRadians(lon2 - lon1);

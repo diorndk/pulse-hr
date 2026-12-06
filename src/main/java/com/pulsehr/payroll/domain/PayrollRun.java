@@ -1,6 +1,7 @@
 package com.pulsehr.payroll.domain;
 
 import com.pulsehr.common.model.BaseAuditableEntity;
+import com.pulsehr.tenant.context.TenantContext;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -8,29 +9,32 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SequenceGenerator;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 
-/**
- * Aggregate Root untuk 1 eksekusi batch penggajian bulanan (mis. periode 2026-12).
- */
 @Entity
 @Table(
         name = "payroll_runs",
         uniqueConstraints = @UniqueConstraint(
-                name = "uq_payroll_runs_period",
-                columnNames = {"period_year", "period_month"}
+                name = "uq_payroll_runs_tenant_period",
+                columnNames = {"tenant_id", "period_year", "period_month"}
         )
 )
 public class PayrollRun extends BaseAuditableEntity {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "payroll_run_seq_gen")
+    @SequenceGenerator(name = "payroll_run_seq_gen", sequenceName = "payroll_run_seq", allocationSize = 50)
     private Long id;
+
+    @Column(name = "tenant_id", nullable = false)
+    private Long tenantId;
 
     @Column(name = "period_year", nullable = false)
     private int periodYear;
@@ -58,6 +62,15 @@ public class PayrollRun extends BaseAuditableEntity {
     @Column(name = "total_net_payout", nullable = false, precision = 18, scale = 2)
     private BigDecimal totalNetPayout;
 
+    @Column(name = "last_employee_id", nullable = false)
+    private long lastEmployeeId;
+
+    @Column(name = "heartbeat_at")
+    private Instant heartbeatAt;
+
+    @Column(name = "error_summary", length = 500)
+    private String errorSummary;
+
     @Column(name = "duration_millis")
     private Long durationMillis;
 
@@ -75,7 +88,17 @@ public class PayrollRun extends BaseAuditableEntity {
                                    ExecutionMode executionMode,
                                    int totalEmployees,
                                    Instant startedAt) {
+        return start(TenantContext.currentTenantId(), periodYear, periodMonth, executionMode, totalEmployees, startedAt);
+    }
+
+    public static PayrollRun start(Long tenantId,
+                                   int periodYear,
+                                   int periodMonth,
+                                   ExecutionMode executionMode,
+                                   int totalEmployees,
+                                   Instant startedAt) {
         PayrollRun run = new PayrollRun();
+        run.tenantId = Objects.requireNonNull(tenantId, "tenantId must not be null");
         run.periodYear = periodYear;
         run.periodMonth = periodMonth;
         run.executionMode = Objects.requireNonNull(executionMode);
@@ -84,13 +107,54 @@ public class PayrollRun extends BaseAuditableEntity {
         run.processedCount = 0;
         run.failedCount = 0;
         run.totalNetPayout = BigDecimal.ZERO;
+        run.lastEmployeeId = 0L;
         run.startedAt = Objects.requireNonNull(startedAt);
+        run.heartbeatAt = startedAt;
         return run;
     }
 
-    /**
-     * Menyelesaikan batch payroll dengan hasil agregasi yang thread-safe dari semua worker.
-     */
+    public boolean isTerminal() {
+        return this.status == PayrollRunStatus.COMPLETED
+                || this.status == PayrollRunStatus.COMPLETED_WITH_ERRORS;
+    }
+
+    public boolean isRecoverable(Instant now, Duration staleHeartbeatThreshold) {
+        if (this.status == PayrollRunStatus.FAILED) {
+            return true;
+        }
+        if (this.status == PayrollRunStatus.PROCESSING) {
+            Instant lastBeat = this.heartbeatAt != null ? this.heartbeatAt : this.startedAt;
+            return lastBeat == null || lastBeat.isBefore(now.minus(staleHeartbeatThreshold));
+        }
+        return false;
+    }
+
+    public void resumeFromCheckpoint(ExecutionMode mode, int totalEmployees, Instant now) {
+        this.executionMode = Objects.requireNonNull(mode);
+        this.totalEmployees = totalEmployees;
+        this.status = PayrollRunStatus.PROCESSING;
+        this.heartbeatAt = Objects.requireNonNull(now);
+        this.errorSummary = null;
+    }
+
+    public void recordChunkProgress(long chunkLastEmployeeId,
+                                    int chunkProcessed,
+                                    int chunkFailed,
+                                    BigDecimal chunkNetPayout,
+                                    Instant heartbeatAt) {
+        this.lastEmployeeId = chunkLastEmployeeId;
+        this.processedCount += chunkProcessed;
+        this.failedCount += chunkFailed;
+        this.totalNetPayout = this.totalNetPayout.add(Objects.requireNonNull(chunkNetPayout));
+        this.heartbeatAt = Objects.requireNonNull(heartbeatAt);
+    }
+
+    public void markFailed(String reason, Instant failedAt) {
+        this.status = PayrollRunStatus.FAILED;
+        this.heartbeatAt = Objects.requireNonNull(failedAt);
+        this.errorSummary = reason != null && reason.length() > 500 ? reason.substring(0, 500) : reason;
+    }
+
     public void finish(int processedCount,
                        int failedCount,
                        BigDecimal totalNetPayout,
@@ -100,7 +164,9 @@ public class PayrollRun extends BaseAuditableEntity {
         this.failedCount = failedCount;
         this.totalNetPayout = Objects.requireNonNull(totalNetPayout);
         this.completedAt = Objects.requireNonNull(completedAt);
+        this.heartbeatAt = completedAt;
         this.durationMillis = durationMillis;
+        this.errorSummary = null;
         this.status = failedCount > 0
                 ? PayrollRunStatus.COMPLETED_WITH_ERRORS
                 : PayrollRunStatus.COMPLETED;
@@ -108,6 +174,10 @@ public class PayrollRun extends BaseAuditableEntity {
 
     public Long getId() {
         return id;
+    }
+
+    public Long getTenantId() {
+        return tenantId;
     }
 
     public int getPeriodYear() {
@@ -140,6 +210,18 @@ public class PayrollRun extends BaseAuditableEntity {
 
     public BigDecimal getTotalNetPayout() {
         return totalNetPayout;
+    }
+
+    public long getLastEmployeeId() {
+        return lastEmployeeId;
+    }
+
+    public Instant getHeartbeatAt() {
+        return heartbeatAt;
+    }
+
+    public String getErrorSummary() {
+        return errorSummary;
     }
 
     public Long getDurationMillis() {

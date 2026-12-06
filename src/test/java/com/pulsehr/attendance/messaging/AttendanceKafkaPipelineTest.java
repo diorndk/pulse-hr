@@ -4,7 +4,9 @@ import com.pulsehr.attendance.api.dto.AsyncClockInResponse;
 import com.pulsehr.attendance.api.dto.ClockInRequest;
 import com.pulsehr.attendance.domain.AttendanceRecord;
 import com.pulsehr.attendance.domain.AttendanceStatus;
+import com.pulsehr.attendance.domain.PunchType;
 import com.pulsehr.attendance.domain.policy.ActiveEmployeePolicy;
+import com.pulsehr.attendance.domain.policy.AttendancePolicyPipeline;
 import com.pulsehr.attendance.domain.policy.GeofenceValidationPolicy;
 import com.pulsehr.attendance.domain.policy.PunctualityEvaluator;
 import com.pulsehr.attendance.domain.policy.ShiftWindowPolicy;
@@ -19,10 +21,14 @@ import com.pulsehr.common.outbox.OutboxEventStatus;
 import com.pulsehr.common.outbox.OutboxRelayScheduler;
 import com.pulsehr.common.redis.RedisIdempotencyService;
 import com.pulsehr.common.redis.RedisRateLimiter;
+import com.pulsehr.common.redis.RedisRateLimiter.DualBucketDecision;
 import com.pulsehr.employee.domain.Employee;
 import com.pulsehr.employee.domain.EmployeeStatus;
 import com.pulsehr.employee.domain.Shift;
 import com.pulsehr.employee.service.EmployeeCacheService;
+import com.pulsehr.tenant.feature.TenantFeatureContext;
+import com.pulsehr.tenant.service.TenantConfigCacheService;
+import com.pulsehr.tenant.webhook.TenantWebhookDispatcher;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -32,8 +38,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.data.domain.Pageable;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Clock;
@@ -43,7 +52,9 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,20 +62,17 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-/**
- * DAY 4 LAB: Unit Tests untuk Apache Kafka Event-Driven Pipeline,
- * Idempotent Consumer, dan Transactional Outbox Relay!
- */
 @ExtendWith(MockitoExtension.class)
-@DisplayName("Day 4: Kafka Async Pipeline, Idempotent Consumer & Transactional Outbox")
+@DisplayName("Kafka Async Pipeline, Observable Event Outcomes & Lane-Isolated Outbox")
 class AttendanceKafkaPipelineTest {
 
-    private static final Instant FIXED_NOW = Instant.parse("2026-12-03T02:05:00Z"); // 09:05 WIB
+    private static final Instant FIXED_NOW = Instant.parse("2026-12-03T02:05:00Z");
     private final Clock fixedClock = Clock.fixed(FIXED_NOW, ZoneOffset.UTC);
 
     @Mock
@@ -73,6 +81,8 @@ class AttendanceKafkaPipelineTest {
     private RedisIdempotencyService idempotencyService;
     @Mock
     private EmployeeCacheService employeeCacheService;
+    @Mock
+    private TenantConfigCacheService tenantConfigCacheService;
     @Mock
     private AttendanceEventProducer eventProducer;
     @Mock
@@ -83,9 +93,12 @@ class AttendanceKafkaPipelineTest {
     private OutboxEventRepository outboxEventRepository;
     @Mock
     private KafkaTemplate<String, Object> kafkaTemplate;
+    @Mock
+    private TenantWebhookDispatcher webhookDispatcher;
 
     private Employee activeEmployee;
     private AsyncAttendanceService asyncService;
+    private TransactionTemplate directTxTemplate;
 
     @BeforeEach
     void setUp() {
@@ -93,11 +106,28 @@ class AttendanceKafkaPipelineTest {
         Shift shift = new Shift(1L, "REG", "Regular", LocalTime.of(9, 0), LocalTime.of(18, 0), 15, "Asia/Jakarta");
         activeEmployee = new Employee(1L, "EMP-1", "Budi", "budi@pulsehr.local", EmployeeStatus.ACTIVE, shift, new BigDecimal("15000000"));
 
+        directTxTemplate = new TransactionTemplate() {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) {
+                return action.doInTransaction(mock(TransactionStatus.class));
+            }
+
+            @Override
+            public void executeWithoutResult(Consumer<TransactionStatus> action) {
+                action.accept(mock(TransactionStatus.class));
+            }
+        };
+
         asyncService = new AsyncAttendanceService(
                 rateLimiter,
                 idempotencyService,
                 employeeCacheService,
-                List.of(new ActiveEmployeePolicy(), new ShiftWindowPolicy(props), new GeofenceValidationPolicy(props)),
+                tenantConfigCacheService,
+                new AttendancePolicyPipeline(List.of(
+                        new ActiveEmployeePolicy(),
+                        new ShiftWindowPolicy(props),
+                        new GeofenceValidationPolicy(props)
+                )),
                 new PunctualityEvaluator(),
                 eventProducer,
                 fixedClock
@@ -111,7 +141,9 @@ class AttendanceKafkaPipelineTest {
         @Test
         @DisplayName("should validate in memory via Redis cache and enqueue Kafka event with ZERO DB hits")
         void shouldEnqueueClockInEventToKafka() {
-            when(rateLimiter.isAllowed(anyString(), anyInt(), any(Duration.class))).thenReturn(true);
+            when(tenantConfigCacheService.getActiveTenant(1L)).thenReturn(TenantFeatureContext.defaultContext(1L));
+            when(rateLimiter.evaluateDualBucket(anyString(), anyInt(), any(Duration.class),
+                    anyString(), anyInt(), any(Duration.class))).thenReturn(DualBucketDecision.ALLOWED);
             when(idempotencyService.tryAcquire(eq("idem-v2-1"), any(Duration.class))).thenReturn(true);
             when(employeeCacheService.getEmployeeWithShift(1L)).thenReturn(activeEmployee);
 
@@ -124,15 +156,19 @@ class AttendanceKafkaPipelineTest {
             verify(eventProducer).publishClockIn(eventCaptor.capture());
 
             assertThat(response.evaluatedStatus()).isEqualTo(AttendanceStatus.ON_TIME);
+            assertThat(eventCaptor.getValue().tenantId()).isEqualTo(1L);
             assertThat(eventCaptor.getValue().employeeId()).isEqualTo(1L);
             assertThat(eventCaptor.getValue().idempotencyKey()).isEqualTo("idem-v2-1");
+            verify(idempotencyService).recordPendingEvent(eq(response.eventId()), eq(1L), eq(PunchType.CLOCK_IN), any(Duration.class));
             verify(idempotencyService).markCompleted(eq("idem-v2-1"), eq(response.eventId()), any(Duration.class));
         }
 
         @Test
-        @DisplayName("should reject with RATE_LIMIT_EXCEEDED (429) before touching Redis cache or Kafka")
+        @DisplayName("should reject with RATE_LIMIT_EXCEEDED (429) before touching Employee cache or Kafka")
         void shouldBlockWhenRateLimitExceeded() {
-            when(rateLimiter.isAllowed(anyString(), anyInt(), any(Duration.class))).thenReturn(false);
+            when(tenantConfigCacheService.getActiveTenant(1L)).thenReturn(TenantFeatureContext.defaultContext(1L));
+            when(rateLimiter.evaluateDualBucket(anyString(), anyInt(), any(Duration.class),
+                    anyString(), anyInt(), any(Duration.class))).thenReturn(DualBucketDecision.SUBJECT_LIMITED);
 
             assertThatThrownBy(() -> asyncService.enqueueClockIn(new ClockInRequest(1L, -6.2, 106.8166), "k1"))
                     .isInstanceOf(BusinessRuleViolationException.class)
@@ -145,12 +181,14 @@ class AttendanceKafkaPipelineTest {
         @Test
         @DisplayName("should release Redis idempotency key when geofence validation fails so user can move closer and retry")
         void shouldReleaseIdempotencyKeyOnValidationFailure() {
-            when(rateLimiter.isAllowed(anyString(), anyInt(), any(Duration.class))).thenReturn(true);
+            when(tenantConfigCacheService.getActiveTenant(1L)).thenReturn(TenantFeatureContext.defaultContext(1L));
+            when(rateLimiter.evaluateDualBucket(anyString(), anyInt(), any(Duration.class),
+                    anyString(), anyInt(), any(Duration.class))).thenReturn(DualBucketDecision.ALLOWED);
             when(idempotencyService.tryAcquire(eq("idem-fail"), any(Duration.class))).thenReturn(true);
             when(employeeCacheService.getEmployeeWithShift(1L)).thenReturn(activeEmployee);
 
             assertThatThrownBy(() -> asyncService.enqueueClockIn(
-                    new ClockInRequest(1L, -6.250000, 106.816666), // Jauh di luar geofence!
+                    new ClockInRequest(1L, -6.250000, 106.816666),
                     "idem-fail"
             ))
                     .isInstanceOf(BusinessRuleViolationException.class)
@@ -163,60 +201,115 @@ class AttendanceKafkaPipelineTest {
     }
 
     @Nested
-    @DisplayName("AttendanceEventConsumer (Idempotent Consumer)")
+    @DisplayName("AttendanceEventConsumer (Observable Outcomes & Non-Silent Error Handling)")
     class IdempotentConsumerTests {
 
         @Test
-        @DisplayName("should persist AttendanceRecord + ProcessedEvent on first delivery and skip redelivered duplicate")
+        @DisplayName("should persist AttendanceRecord + PERSISTED ProcessedEvent on first delivery and skip redelivered duplicate")
         void shouldDeduplicateRedeliveredKafkaEvent() {
             SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
             AttendanceEventConsumer consumer = new AttendanceEventConsumer(
-                    attendanceRepository, processedEventRepository, fixedClock, meterRegistry
+                    attendanceRepository, processedEventRepository, directTxTemplate, fixedClock, meterRegistry
             );
 
             AttendanceClockInEvent event = new AttendanceClockInEvent(
-                    "evt-uuid-1", 1L, LocalDate.of(2026, 12, 3), FIXED_NOW,
+                    "evt-uuid-1", 1L, 1L, LocalDate.of(2026, 12, 3), FIXED_NOW,
                     -6.2, 106.8166, AttendanceStatus.ON_TIME, 0, "idem-1", "cid-1"
             );
 
-            // Delivery #1: belum pernah diproses
             when(processedEventRepository.existsById("evt-uuid-1")).thenReturn(false);
-            when(attendanceRepository.existsByEmployeeIdAndWorkDate(1L, LocalDate.of(2026, 12, 3))).thenReturn(false);
+            when(attendanceRepository.findByTenantIdAndIdempotencyKey(1L, "idem-1")).thenReturn(Optional.empty());
+            when(attendanceRepository.existsByTenantIdAndEmployeeIdAndWorkDate(1L, 1L, LocalDate.of(2026, 12, 3)))
+                    .thenReturn(false);
 
             consumer.handleClockInEvent(event);
 
+            ArgumentCaptor<ProcessedEvent> peCaptor = ArgumentCaptor.forClass(ProcessedEvent.class);
             verify(attendanceRepository).save(any(AttendanceRecord.class));
-            verify(processedEventRepository).save(any(ProcessedEvent.class));
+            verify(processedEventRepository).save(peCaptor.capture());
+            assertThat(peCaptor.getValue().getOutcome()).isEqualTo(EventOutcome.PERSISTED);
             assertThat(meterRegistry.counter("pulsehr.attendance.kafka.consumed").count()).isEqualTo(1.0);
 
-            // Delivery #2 (simulasi Kafka rebalance / at-least-once redelivery): sudah ada di processed_events!
             when(processedEventRepository.existsById("evt-uuid-1")).thenReturn(true);
-
             consumer.handleClockInEvent(event);
 
-            // Pastikan TIDAK ada save kedua & counter duplicates_skipped bertambah!
-            verify(attendanceRepository, org.mockito.Mockito.times(1)).save(any(AttendanceRecord.class));
+            verify(attendanceRepository, times(1)).save(any(AttendanceRecord.class));
             assertThat(meterRegistry.counter("pulsehr.attendance.kafka.duplicates_skipped").count()).isEqualTo(1.0);
+        }
+
+        @Test
+        @DisplayName("should record REJECTED outcome with reason (no silent drop!) when CLOCK_OUT arrives without CLOCK_IN")
+        void shouldRecordRejectedOutcomeInsteadOfDroppingSilently() {
+            SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+            AttendanceEventConsumer consumer = new AttendanceEventConsumer(
+                    attendanceRepository, processedEventRepository, directTxTemplate, fixedClock, meterRegistry
+            );
+
+            AttendanceClockInEvent orphanClockOut = new AttendanceClockInEvent(
+                    "evt-orphan-out", 1L, 1L, PunchType.CLOCK_OUT, LocalDate.of(2026, 12, 3), FIXED_NOW,
+                    -6.2, 106.8166, AttendanceStatus.COMPLETED, 0, null, "cid-2"
+            );
+
+            when(processedEventRepository.existsById("evt-orphan-out")).thenReturn(false);
+            when(attendanceRepository.findByTenantIdAndEmployeeIdAndWorkDateForUpdate(1L, 1L, LocalDate.of(2026, 12, 3)))
+                    .thenReturn(Optional.empty());
+
+            consumer.handleClockInEvent(orphanClockOut);
+
+            ArgumentCaptor<ProcessedEvent> peCaptor = ArgumentCaptor.forClass(ProcessedEvent.class);
+            verify(processedEventRepository).save(peCaptor.capture());
+            assertThat(peCaptor.getValue().getOutcome()).isEqualTo(EventOutcome.REJECTED);
+            assertThat(peCaptor.getValue().getReason()).contains("ATT_NOT_FOUND");
+            assertThat(meterRegistry.counter("pulsehr.attendance.kafka.rejected").count()).isEqualTo(1.0);
+        }
+
+        @Test
+        @DisplayName("should rethrow non-unique DataIntegrityViolationException (e.g. FK violation) so DefaultErrorHandler retries -> DLT")
+        void shouldRethrowNonDuplicateIntegrityFailureToTriggerRetryAndDlt() {
+            SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+            AttendanceEventConsumer consumer = new AttendanceEventConsumer(
+                    attendanceRepository, processedEventRepository, directTxTemplate, fixedClock, meterRegistry
+            );
+
+            AttendanceClockInEvent badEvent = new AttendanceClockInEvent(
+                    "evt-fk-fail", 1L, 999999L, LocalDate.of(2026, 12, 3), FIXED_NOW,
+                    -6.2, 106.8166, AttendanceStatus.ON_TIME, 0, null, "cid-3"
+            );
+
+            when(processedEventRepository.existsById("evt-fk-fail")).thenReturn(false);
+            when(attendanceRepository.existsByTenantIdAndEmployeeIdAndWorkDate(1L, 999999L, LocalDate.of(2026, 12, 3)))
+                    .thenReturn(false);
+            when(attendanceRepository.save(any())).thenThrow(
+                    new DataIntegrityViolationException("insert or update on table violates foreign key constraint fk_employee")
+            );
+
+            assertThatThrownBy(() -> consumer.handleClockInEvent(badEvent))
+                    .isInstanceOf(DataIntegrityViolationException.class);
         }
     }
 
     @Nested
-    @DisplayName("OutboxRelayScheduler (Transactional Outbox Pattern)")
+    @DisplayName("OutboxRelayScheduler (Lane-Isolated SKIP LOCKED + Backoff)")
     class OutboxRelayTests {
 
         @Test
-        @DisplayName("should publish PENDING outbox event to Kafka and transition status to PUBLISHED")
+        @DisplayName("should claim Kafka lane via SKIP LOCKED, publish outside TX, and transition to PUBLISHED")
         void shouldRelayPendingOutboxEvent() {
             OutboxEvent pending = OutboxEvent.pending(
                     "PAYROLL_RUN", "10", "PAYROLL_COMPLETED",
-                    "payroll.completed.v1", "2026-12", "{\"id\":10}", FIXED_NOW
+                    "payroll.completed.v1", "1:2026-12", "{\"id\":10}", FIXED_NOW
             );
-            when(outboxEventRepository.findByStatusOrderByCreatedAtAsc(eq(OutboxEventStatus.PENDING), any(Pageable.class)))
+            when(outboxEventRepository.lockClaimableKafkaBatchSkipLocked(eq(50), any(), any()))
                     .thenReturn(List.of(pending));
-            when(kafkaTemplate.send("payroll.completed.v1", "2026-12", "{\"id\":10}"))
+            when(outboxEventRepository.lockClaimableWebhookBatchSkipLocked(eq(50), any(), any()))
+                    .thenReturn(List.of());
+            when(outboxEventRepository.saveAll(any())).thenAnswer(inv -> inv.getArgument(0));
+            when(kafkaTemplate.send("payroll.completed.v1", "1:2026-12", "{\"id\":10}"))
                     .thenReturn(CompletableFuture.completedFuture(null));
 
-            OutboxRelayScheduler scheduler = new OutboxRelayScheduler(outboxEventRepository, kafkaTemplate, fixedClock, 50);
+            OutboxRelayScheduler scheduler = new OutboxRelayScheduler(
+                    outboxEventRepository, kafkaTemplate, webhookDispatcher, directTxTemplate, fixedClock, 50
+            );
 
             int count = scheduler.publishPendingEvents();
 
@@ -226,20 +319,30 @@ class AttendanceKafkaPipelineTest {
         }
 
         @Test
-        @DisplayName("should increment retryCount and mark FAILED after 5 consecutive Kafka publish failures")
-        void shouldMarkFailedAfterMaxRetries() {
+        @DisplayName("should schedule exponential nextAttemptAt backoff and mark FAILED after 5 consecutive failures")
+        void shouldApplyBackoffAndMarkFailedAfterMaxRetries() {
             OutboxEvent event = OutboxEvent.pending(
                     "PAYROLL_RUN", "11", "PAYROLL_COMPLETED",
-                    "payroll.completed.v1", "2026-12", "{\"id\":11}", FIXED_NOW
+                    "payroll.completed.v1", "1:2026-12", "{\"id\":11}", FIXED_NOW
             );
-            when(outboxEventRepository.findByStatusOrderByCreatedAtAsc(eq(OutboxEventStatus.PENDING), any(Pageable.class)))
+            when(outboxEventRepository.lockClaimableKafkaBatchSkipLocked(eq(50), any(), any()))
                     .thenReturn(List.of(event));
+            when(outboxEventRepository.lockClaimableWebhookBatchSkipLocked(eq(50), any(), any()))
+                    .thenReturn(List.of());
+            when(outboxEventRepository.saveAll(any())).thenAnswer(inv -> inv.getArgument(0));
             when(kafkaTemplate.send(anyString(), anyString(), any()))
                     .thenReturn(CompletableFuture.failedFuture(new RuntimeException("Broker offline")));
 
-            OutboxRelayScheduler scheduler = new OutboxRelayScheduler(outboxEventRepository, kafkaTemplate, fixedClock, 50);
+            OutboxRelayScheduler scheduler = new OutboxRelayScheduler(
+                    outboxEventRepository, kafkaTemplate, webhookDispatcher, directTxTemplate, fixedClock, 50
+            );
 
-            for (int i = 0; i < 5; i++) {
+            scheduler.publishPendingEvents();
+            assertThat(event.getRetryCount()).isEqualTo(1);
+            assertThat(event.getStatus()).isEqualTo(OutboxEventStatus.PENDING);
+            assertThat(event.getNextAttemptAt()).isEqualTo(FIXED_NOW.plusSeconds(2));
+
+            for (int i = 1; i < 5; i++) {
                 scheduler.publishPendingEvents();
             }
 

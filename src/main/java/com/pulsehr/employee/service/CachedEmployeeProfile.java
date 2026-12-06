@@ -8,24 +8,19 @@ import java.math.BigDecimal;
 import java.time.LocalTime;
 
 /**
- * Flat, immutable JSON-friendly DTO yang disimpan di Redis untuk profil Employee + Shift.
- *
- * <p><b>TEACHING NOTE (JANGAN PERNAH Simpan JPA Entity Langsung di Redis!):</b>
- * Menyimpan entity Hibernate ke Redis (terutama pakai Java Serialization) sering meledak karena:
- * <ul>
- *   <li>{@code LazyInitializationException} atau proxy Hibernate ikut ter-serialize.</li>
- *   <li>Deploy baru yang mengubah 1 field entity langsung merusak deserialization seluruh cache lama!</li>
- * </ul>
- * Dengan menyimpan JSON DTO datar seperti {@code CachedEmployeeProfile}, ukuran payload kecil (~250 byte),
- * manusiawi dibaca lewat {@code redis-cli GET}, dan aman saat rolling deployment!
+ * Flat, immutable JSON-friendly DTO cached in Redis for Employee + Shift profiles.
  */
 public record CachedEmployeeProfile(
+        Long tenantId,
         Long employeeId,
         String employeeCode,
         String fullName,
         String email,
         EmployeeStatus status,
         BigDecimal baseMonthlySalary,
+        String customAttributesJson,
+        String idpSubject,
+        boolean wfhEligible,
         Long shiftId,
         String shiftCode,
         String shiftName,
@@ -38,12 +33,16 @@ public record CachedEmployeeProfile(
     public static CachedEmployeeProfile from(Employee employee) {
         Shift shift = employee.getShift();
         return new CachedEmployeeProfile(
+                employee.getTenantId(),
                 employee.getId(),
                 employee.getEmployeeCode(),
                 employee.getFullName(),
                 employee.getEmail(),
                 employee.getStatus(),
                 employee.getBaseMonthlySalary(),
+                employee.getCustomAttributesJson(),
+                employee.getIdpSubject(),
+                employee.isWfhEligible(),
                 shift.getId(),
                 shift.getCode(),
                 shift.getName(),
@@ -54,14 +53,10 @@ public record CachedEmployeeProfile(
         );
     }
 
-    /**
-     * Merekonstruksi domain object {@link Employee} & {@link Shift} yang ringan (detached, in-memory)
-     * agar semua {@code AttendanceValidationPolicy} dan {@code PunctualityEvaluator} bisa langsung memakainya
-     * tanpa perlu menyentuh PostgreSQL sama sekali saat spike jam 08:00!
-     */
     public Employee toDomainEmployee() {
         Shift shift = new Shift(
                 shiftId,
+                tenantId,
                 shiftCode,
                 shiftName,
                 shiftStartTime,
@@ -71,12 +66,16 @@ public record CachedEmployeeProfile(
         );
         return new Employee(
                 employeeId,
+                tenantId,
                 employeeCode,
                 fullName,
                 email,
                 status,
                 shift,
-                baseMonthlySalary
+                baseMonthlySalary,
+                customAttributesJson,
+                idpSubject,
+                wfhEligible
         );
     }
 }

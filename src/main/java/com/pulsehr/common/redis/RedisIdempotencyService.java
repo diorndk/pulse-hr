@@ -1,117 +1,154 @@
 package com.pulsehr.common.redis;
 
+import com.pulsehr.attendance.domain.PunchType;
+import com.pulsehr.tenant.context.TenantContext;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
- * Atomic Idempotency Guard berbasis Redis ({@code SET key value NX EX ttl}).
- *
- * <p><b>TEACHING NOTE (Atomicity di Distributed Systems):</b>
- * Saat jam 08:00 pagi, jari karyawan mengetuk tombol "Absen Masuk" 3 kali karena jaringan lambat.
- * Jika kita menulis:
- * <pre>{@code
- * if (!redis.hasKey(key)) {      // <-- RACE CONDITION WINDOW!
- *     redis.set(key, "IN_PROGRESS");
- * }
- * }</pre>
- * Dua request dari 2 pod Kubernetes bisa sama-sama melihat {@code hasKey == false}!
- *
- * <p><b>Solusi Atomic:</b> {@code SET key value NX EX ttl} ({@code setIfAbsent}) dijalankan sebagai
- * <b>1 operasi atomik</b> di single-threaded event loop Redis. Hanya TEPAT SATU request yang akan
- * menerima {@code true}!
- *
- * <p><b>Graceful Degradation (Resilience):</b>
- * Jika Redis sedang down, kita melakukan <i>fail-open</i> (log warning dan biarkan request lanjut
- * ke PostgreSQL, karena tabel {@code attendance_records} tetap punya {@code UNIQUE (idempotency_key)}
- * dan {@code UNIQUE (employee_id, work_date)} sebagai pertahanan terakhir!).
+ * Atomic Idempotency Guard & Async Event Pending-Status Tracker backed by Redis ({@code SET NX EX})
+ * and protected by Resilience4j Circuit Breaker ({@code redisCache}) so Redis outages fail-fast
+ * in microseconds instead of stalling request threads on socket timeouts.
  */
 @Service
 public class RedisIdempotencyService {
 
     private static final Logger log = LoggerFactory.getLogger(RedisIdempotencyService.class);
-    private static final String KEY_PREFIX = "pulsehr:idempotency:";
     private static final String IN_PROGRESS_MARKER = "IN_PROGRESS";
 
     private final StringRedisTemplate redisTemplate;
+    private final CircuitBreakerRegistry circuitBreakerRegistry;
 
     public RedisIdempotencyService(StringRedisTemplate redisTemplate) {
-        this.redisTemplate = redisTemplate;
+        this(redisTemplate, null);
     }
 
-    /**
-     * Mencoba mengklaim idempotency key secara atomik.
-     *
-     * @param idempotencyKey kunci unik dari header {@code Idempotency-Key}
-     * @param ttl            masa berlaku key (mis. 24 jam)
-     * @return {@code true} jika key baru saja diklaim oleh request ini (lanjut proses),
-     *         {@code false} jika key sudah pernah dipakai/sedang diproses oleh request lain.
-     */
+    @Autowired
+    public RedisIdempotencyService(StringRedisTemplate redisTemplate,
+                                   CircuitBreakerRegistry circuitBreakerRegistry) {
+        this.redisTemplate = redisTemplate;
+        this.circuitBreakerRegistry = circuitBreakerRegistry;
+    }
+
+    public record PendingEventMeta(Long employeeId, PunchType punchType) {
+    }
+
     public boolean tryAcquire(String idempotencyKey, Duration ttl) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return true;
         }
+        String fullKey = buildIdempotencyKey(idempotencyKey);
         try {
-            Boolean acquired = redisTemplate.opsForValue()
-                    .setIfAbsent(KEY_PREFIX + idempotencyKey.trim(), IN_PROGRESS_MARKER, ttl);
+            Boolean acquired = executeWithCircuitBreaker(
+                    () -> redisTemplate.opsForValue().setIfAbsent(fullKey, IN_PROGRESS_MARKER, ttl)
+            );
             return Boolean.TRUE.equals(acquired);
         } catch (Exception ex) {
-            log.warn("Redis unavailable during idempotency check for key={}; falling back to DB constraints. Reason: {}",
+            log.warn("Redis unavailable/open during idempotency check for key={}; falling back to DB constraints: {}",
                     idempotencyKey, ex.getMessage());
             return true;
         }
     }
 
-    /**
-     * Menyimpan hasil akhir (mis. payload JSON atau status COMPLETED) setelah proses sukses.
-     */
     public void markCompleted(String idempotencyKey, String serializedResponse, Duration ttl) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return;
         }
+        String fullKey = buildIdempotencyKey(idempotencyKey);
         try {
-            redisTemplate.opsForValue().set(KEY_PREFIX + idempotencyKey.trim(), serializedResponse, ttl);
+            executeWithCircuitBreaker(() -> {
+                redisTemplate.opsForValue().set(fullKey, serializedResponse, ttl);
+                return null;
+            });
         } catch (Exception ex) {
             log.warn("Failed to persist completed idempotency result to Redis for key={}: {}",
                     idempotencyKey, ex.getMessage());
         }
     }
 
-    /**
-     * Membaca hasil yang pernah disimpan (jika ada), atau {@code IN_PROGRESS} jika request pertama
-     * belum selesai.
-     */
     public Optional<String> getExistingValue(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return Optional.empty();
         }
+        String fullKey = buildIdempotencyKey(idempotencyKey);
         try {
-            return Optional.ofNullable(redisTemplate.opsForValue().get(KEY_PREFIX + idempotencyKey.trim()));
+            return Optional.ofNullable(executeWithCircuitBreaker(() -> redisTemplate.opsForValue().get(fullKey)));
         } catch (Exception ex) {
             log.warn("Redis unavailable reading idempotency key={}: {}", idempotencyKey, ex.getMessage());
             return Optional.empty();
         }
     }
 
-    /**
-     * Menghapus key jika proses gagal karena transient error (agar client boleh retry dengan key yang sama).
-     */
     public void releaseOnFailure(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             return;
         }
+        String fullKey = buildIdempotencyKey(idempotencyKey);
         try {
-            redisTemplate.delete(KEY_PREFIX + idempotencyKey.trim());
+            executeWithCircuitBreaker(() -> redisTemplate.delete(fullKey));
         } catch (Exception ex) {
             log.warn("Failed to release idempotency key={} on failure: {}", idempotencyKey, ex.getMessage());
         }
     }
 
+    public void recordPendingEvent(String eventId, Long employeeId, PunchType punchType, Duration ttl) {
+        if (eventId == null || employeeId == null || punchType == null) {
+            return;
+        }
+        String key = buildEventStatusKey(eventId);
+        String value = employeeId + ":" + punchType.name();
+        try {
+            executeWithCircuitBreaker(() -> {
+                redisTemplate.opsForValue().set(key, value, ttl);
+                return null;
+            });
+        } catch (Exception ex) {
+            log.debug("Skipped Redis pending-event marker for eventId={}: {}", eventId, ex.getMessage());
+        }
+    }
+
+    public Optional<PendingEventMeta> getPendingEvent(String eventId) {
+        if (eventId == null || eventId.isBlank()) {
+            return Optional.empty();
+        }
+        String key = buildEventStatusKey(eventId);
+        try {
+            String raw = executeWithCircuitBreaker(() -> redisTemplate.opsForValue().get(key));
+            if (raw == null || !raw.contains(":")) {
+                return Optional.empty();
+            }
+            String[] parts = raw.split(":", 2);
+            return Optional.of(new PendingEventMeta(Long.parseLong(parts[0]), PunchType.valueOf(parts[1])));
+        } catch (Exception ex) {
+            log.debug("Redis unavailable reading pending event marker eventId={}: {}", eventId, ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
     public boolean isInProgressMarker(String value) {
         return IN_PROGRESS_MARKER.equals(value);
+    }
+
+    private <T> T executeWithCircuitBreaker(Supplier<T> action) {
+        if (circuitBreakerRegistry == null) {
+            return action.get();
+        }
+        return circuitBreakerRegistry.circuitBreaker("redisCache").executeSupplier(action);
+    }
+
+    private String buildIdempotencyKey(String idempotencyKey) {
+        return "pulsehr:t:" + TenantContext.currentTenantId() + ":idempotency:" + idempotencyKey.trim();
+    }
+
+    private String buildEventStatusKey(String eventId) {
+        return "pulsehr:t:" + TenantContext.currentTenantId() + ":att-event:" + eventId.trim();
     }
 }

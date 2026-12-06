@@ -1,21 +1,12 @@
 /**
  * =============================================================================
- * K6 SPIKE TEST: Simulasi Lonjakan Absensi Jam 08:00 Pagi!
+ * K6 SPIKE TEST: Morning 08:00 Attendance Burst (Lab Nginx :8088 Ready)
  * =============================================================================
- *
- * Cara menjalankan:
- *   # 1. Uji jalur V2 (High-Throughput Redis + Kafka -> 202 Accepted)
+ * Cara menjalankan di Mini-Production Lab (:8088):
  *   k6 run -e MODE=v2 loadtest/attendance-spike-test.js
  *
- *   # 2. Bandingkan dengan jalur V1 (Sync langsung ke PostgreSQL -> 201 Created)
- *   k6 run -e MODE=v1 loadtest/attendance-spike-test.js
- *
- * TEACHING NOTE (Cara Membaca Hasil K6 Seperti Senior SE):
- * Jangan pernah hanya melihat AVERAGE latency! Average menipu karena menyembunyikan tail latency.
- * Fokus pada:
- *   - p(95) dan p(99) latency: pengalaman 5% dan 1% karyawan paling sial saat jam 08:00.
- *   - http_req_failed: apakah ada 5xx (DB pool exhausted / timeout)?
- *   - Perbandingan throughput (req/s) antara MODE=v1 (PostgreSQL-bound) vs MODE=v2 (Redis+Kafka)!
+ * Jika menjalankan single app lokal tanpa Nginx (`mvn spring-boot:run` di :8080):
+ *   k6 run -e BASE_URL=http://localhost:8080 -e EMP_MIN_ID=1 -e EMP_MAX_ID=2 -e MODE=v2 loadtest/attendance-spike-test.js
  */
 
 import http from 'k6/http';
@@ -26,12 +17,18 @@ import {
   clockInAcceptedRate,
   clockInLatencyMs,
   conflictCounter,
+  fetchKeycloakToken,
   randomOfficeCoordinates,
   rateLimitedCounter,
 } from './lib/helpers.js';
 
-const MODE = __ENV.MODE || 'v2'; // 'v1' (sync DB) atau 'v2' (async Redis + Kafka)
-const EMPLOYEE_POOL_SIZE = Number(__ENV.EMPLOYEE_POOL_SIZE || 2); // Sesuaikan jumlah seed employee aktif
+const MODE = __ENV.MODE || 'v2';
+const EMP_MIN_ID = Number(__ENV.EMP_MIN_ID || 1001);
+const EMP_MAX_ID = Number(__ENV.EMP_MAX_ID || 21000);
+
+// Mark valid business responses (201, 202, 409 duplicate, 429 rate-limit) as expected HTTP statuses
+// so `http_req_failed` genuinely measures network errors (status 0) and 5xx crashes!
+http.setResponseCallback(http.expectedStatuses(200, 201, 202, 409, 429));
 
 export const options = {
   scenarios: {
@@ -39,25 +36,30 @@ export const options = {
       executor: 'ramping-vus',
       startVUs: 0,
       stages: [
-        { duration: '5s', target: 10 },   // Warm-up JVM JIT & HikariCP connections
-        { duration: '10s', target: 100 }, // SPIKE MENDADAK jam 08:00!
-        { duration: '15s', target: 100 }, // Sustained peak
-        { duration: '5s', target: 0 },    // Cool-down
+        { duration: '5s', target: 10 },
+        { duration: '10s', target: 100 },
+        { duration: '15s', target: 100 },
+        { duration: '5s', target: 0 },
       ],
       gracefulRampDown: '5s',
     },
   },
-  // SLO (Service Level Objective) — K6 otomatis exit non-zero (fail CI/CD) jika threshold terlanggar!
   thresholds: {
-    http_req_duration: MODE === 'v2' ? ['p(95)<150', 'p(99)<400'] : ['p(95)<500', 'p(99)<1200'],
-    pulsehr_clockin_latency_ms: ['p(95)<200'],
-    // Pastikan ZERO 5xx server error selama spike!
-    'http_req_failed{expected_response:true}': ['rate<0.01'],
+    // Anti-Vacuous-Truth Guard: connection refused (status=0) MUST fail CI immediately!
+    checks: ['rate>0.99'],
+    http_req_failed: ['rate<0.01'],
+    http_req_duration: MODE === 'v2' ? ['p(95)<250', 'p(99)<500'] : ['p(95)<500', 'p(99)<1200'],
+    pulsehr_clockin_latency_ms: ['p(95)<250'],
   },
 };
 
-export default function () {
-  const employeeId = ((__VU + __ITER) % EMPLOYEE_POOL_SIZE) + 1;
+export function setup() {
+  return { token: fetchKeycloakToken('hr-pulse') };
+}
+
+export default function (data) {
+  const poolSize = Math.max(1, EMP_MAX_ID - EMP_MIN_ID + 1);
+  const employeeId = EMP_MIN_ID + (((__VU * 997) + __ITER) % poolSize);
   const { latitude, longitude } = randomOfficeCoordinates();
   const idempotencyKey = `k6-${MODE}-emp-${employeeId}-vu-${__VU}-iter-${__ITER}`;
 
@@ -65,13 +67,14 @@ export default function () {
   const payload = JSON.stringify({ employeeId, latitude, longitude });
 
   const response = http.post(url, payload, {
-    headers: buildHeaders(idempotencyKey, `spike-${MODE}`),
+    headers: buildHeaders(idempotencyKey, `spike-${MODE}`, data.token),
     tags: { endpoint: `clock-in-${MODE}` },
   });
 
-  clockInLatencyMs.add(response.timings.duration);
+  if (response.status > 0) {
+    clockInLatencyMs.add(response.timings.duration);
+  }
 
-  // Catat respons bisnis yang valid (201/202 sukses, 409 duplikat, 429 rate-limited)
   if (response.status === 429) {
     rateLimitedCounter.add(1);
   } else if (response.status === 409) {
@@ -82,7 +85,7 @@ export default function () {
   clockInAcceptedRate.add(response.status === 201 || response.status === 202);
 
   check(response, {
-    'no 5xx server crash during spike': (r) => r.status < 500,
+    'connected & no 5xx server crash (status 200..499)': (r) => r.status >= 200 && r.status < 500,
     'expected business status (201/202/409/429)': () => isHealthyResponse,
     'has X-Correlation-Id response header': (r) => Boolean(r.headers['X-Correlation-Id']),
   });

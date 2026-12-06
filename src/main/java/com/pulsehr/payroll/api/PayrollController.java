@@ -12,12 +12,18 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.net.URI;
 import java.util.List;
 
 /**
- * REST Controller untuk operasi Payroll batch akhir bulan.
+ * REST Controller for monthly Payroll batch execution &amp; paginated slip retrieval.
+ *
+ * <p>Defaults to asynchronous execution ({@code 202 Accepted} + {@code Location} header) so large
+ * enterprise runs never hit HTTP reverse-proxy timeouts, while supporting {@code ?async=false} for
+ * small synchronous runs.
  */
 @RestController
 @RequestMapping("/api/v1/payroll")
@@ -31,8 +37,15 @@ public class PayrollController {
 
     @PostMapping("/runs")
     public ResponseEntity<PayrollRunResponse> triggerMonthlyPayroll(
-            @Valid @RequestBody RunPayrollRequest request
+            @Valid @RequestBody RunPayrollRequest request,
+            @RequestParam(defaultValue = "true") boolean async
     ) {
+        if (async) {
+            PayrollRunResponse response = payrollBatchEngine.triggerMonthlyPayrollAsync(request);
+            return ResponseEntity.accepted()
+                    .location(URI.create("/api/v1/payroll/runs/" + response.id()))
+                    .body(response);
+        }
         PayrollRunResponse response = payrollBatchEngine.runMonthlyPayroll(request);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
@@ -43,7 +56,11 @@ public class PayrollController {
     }
 
     @GetMapping("/runs/{runId}/items")
-    public ResponseEntity<List<PayrollItemResponse>> getPayrollItems(@PathVariable Long runId) {
-        return ResponseEntity.ok(payrollBatchEngine.getPayrollItems(runId));
+    public ResponseEntity<List<PayrollItemResponse>> getPayrollItems(
+            @PathVariable Long runId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "200") int size
+    ) {
+        return ResponseEntity.ok(payrollBatchEngine.getPayrollItems(runId, page, size));
     }
 }

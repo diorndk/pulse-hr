@@ -1,25 +1,33 @@
 server:
   port: 8080
   shutdown: graceful
+  forward-headers-strategy: native
 
 spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 45s
+  config:
+    import: optional:file:.env[.properties]
   application:
     name: pulse-hr
 
-  # Virtual Threads bisa diaktifkan secara global untuk Tomcat request threads,
-  # namun untuk Payroll Engine kita juga menyediakan eksplisit mode PLATFORM_THREADS vs VIRTUAL_THREADS
-  # agar kamu bisa membandingkan keduanya secara langsung!
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${OAUTH2_JWKS_URI:http://localhost:8180/realms/pulsehr/protocol/openid-connect/certs}
+
   threads:
     virtual:
-      enabled: false
+      enabled: true
 
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/pulsehr}
-    username: ${DB_USERNAME:pulsehr}
-    password: ${DB_PASSWORD:pulsehr_dev_password}
+    url: ${DB_URL:jdbc:postgresql://localhost:5436/pulsehr?reWriteBatchedInserts=true}
+    username: ${DB_USERNAME:}
+    password: ${DB_PASSWORD:}
     hikari:
       pool-name: PulseHrHikariPool
-      maximum-pool-size: 10
+      maximum-pool-size: ${DB_MAX_POOL_SIZE:10}
       minimum-idle: 5
       connection-timeout: 3000
       idle-timeout: 300000
@@ -46,18 +54,12 @@ spring:
   data:
     redis:
       host: ${REDIS_HOST:localhost}
-      port: ${REDIS_PORT:6379}
-      timeout: 500ms  # Fail fast! Cache yang lambat lebih berbahaya daripada cache miss!
+      port: ${REDIS_PORT:6373}
+      password: ${REDIS_PASSWORD:}
+      timeout: 500ms
 
-  # =========================================================================
-  # TEACHING NOTE — KAFKA PRODUCTION-GRADE SETTINGS
-  # - acks=all + enable.idempotence=true: Mencegah data loss & duplicate message saat broker retry.
-  # - enable-auto-commit=false (AckMode.RECORD): Offset HANYA di-commit setelah DB commit sukses!
-  #   Jika consumer crash di tengah proses, message akan dikirim ulang (at-least-once delivery),
-  #   lalu Idempotent Consumer (processed_events table) menjadikannya effectively-once!
-  # =========================================================================
   kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9094}
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
@@ -65,57 +67,89 @@ spring:
       retries: 3
       properties:
         enable.idempotence: true
-        linger.ms: 5          # Batching kecil 5ms untuk menaikkan throughput saat spike jam 08:00
-        batch.size: 32768     # 32 KB batch
+        linger.ms: 5
+        batch.size: 32768
     consumer:
       group-id: pulsehr-attendance-consumer
       auto-offset-reset: earliest
       enable-auto-commit: false
-      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      # Wrap deserializers in ErrorHandlingDeserializer so malformed poison-pill payloads
+      # route cleanly through DefaultErrorHandler -> DLT instead of hanging partition poll()!
+      key-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
       properties:
+        spring.deserializer.key.delegate.class: org.apache.kafka.common.serialization.StringDeserializer
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+        spring.json.value.default.type: com.pulsehr.attendance.messaging.AttendanceClockInEvent
         spring.json.trusted.packages: "com.pulsehr.*"
     listener:
       ack-mode: record
-      concurrency: 3          # 3 consumer thread dalam 1 instance untuk memproses 6 partisi secara paralel
+      concurrency: 3
 
   jackson:
     serialization:
       write-dates-as-timestamps: false
 
-# =========================================================================
-# DAY 7: RESILIENCE4J (Circuit Breaker untuk melindungi aplikasi saat Redis down)
-# =========================================================================
 resilience4j:
   circuitbreaker:
-    instances:
-      redisCache:
+    configs:
+      default:
         sliding-window-type: COUNT_BASED
         sliding-window-size: 10
-        failure-rate-threshold: 50         # Jika >= 50% gagal dari 10 call terakhir -> OPEN circuit!
-        wait-duration-in-open-state: 15s   # Coba half-open setelah 15 detik
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 15s
         permitted-number-of-calls-in-half-open-state: 3
+      tenantWebhook:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 2
+    instances:
+      redisCache:
+        base-config: default
 
-# =========================================================================
-# DAY 7: OBSERVABILITY (Actuator + Prometheus + Structured Logging Correlation ID)
-# =========================================================================
 management:
+  server:
+    port: ${MANAGEMENT_PORT:8080}
   endpoints:
     web:
       exposure:
         include: health,info,metrics,prometheus
   endpoint:
     health:
-      show-details: always
+      show-details: when-authorized
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          # Redis & Kafka are intentionally excluded from readiness so cache/broker blips
+          # degrade gracefully via Circuit Breakers without causing a cluster-wide 503 pod eviction!
+          include: readinessState,db
   metrics:
     tags:
       application: ${spring.application.name}
 
 logging:
   pattern:
-    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%thread] [cid=%X{correlationId:-none}] %logger{36} - %msg%n"
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%thread] [tenant=%X{tenantId:-none} cid=%X{correlationId:-none}] %logger{36} - %msg%n"
+  level:
+    org.apache.kafka: WARN
+    org.springframework.kafka: WARN
 
 pulsehr:
+  security:
+    trust-private-proxies: ${TRUST_PRIVATE_PROXIES:true}
+    allowed-origins: ${CORS_ALLOWED_ORIGINS}
+  multitenancy:
+    enforce-rls-role: ${DB_ENFORCE_RLS_ROLE:true}
+  redis:
+    pubsub:
+      enabled: ${PULSEHR_REDIS_PUBSUB_ENABLED:true}
+  webhook:
+    allow-http: ${PULSEHR_WEBHOOK_ALLOW_HTTP:false}
   attendance:
     office-latitude: -6.200000
     office-longitude: 106.816666
@@ -123,12 +157,22 @@ pulsehr:
     max-early-clock-in-minutes: 120
   kafka:
     enabled: ${PULSEHR_KAFKA_ENABLED:true}
+    auto-create-topics: ${KAFKA_AUTO_CREATE_TOPICS:true}
+    partitions: ${KAFKA_TOPIC_PARTITIONS:6}
+    dlt-partitions: ${KAFKA_DLT_PARTITIONS:3}
+    payroll-partitions: ${KAFKA_PAYROLL_PARTITIONS:3}
+    replication-factor: ${KAFKA_TOPIC_REPLICAS:1}
+    min-insync-replicas: ${KAFKA_MIN_ISR:1}
     attendance-clock-in-topic: attendance.clock-in.v1
     attendance-clock-in-dlt: attendance.clock-in.v1.dlt
     payroll-completed-topic: payroll.completed.v1
   payroll:
-    max-db-concurrency: 8      # Semaphore permits (harus < HikariCP max-pool-size=10 agar API absensi tidak kelaparan!)
+    max-db-concurrency: 8
+    chunk-size: 200
     lock-ttl-seconds: 300
   outbox:
     poll-interval-ms: 2000
     batch-size: 50
+  retention:
+    days: 7
+    cleanup-interval-ms: 3600000

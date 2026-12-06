@@ -1,7 +1,12 @@
 package com.pulsehr.common.redis;
 
+import com.pulsehr.common.exception.BusinessRuleViolationException;
+import com.pulsehr.common.exception.ErrorCode;
+import com.pulsehr.tenant.context.TenantContext;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -10,38 +15,17 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
- * Production-Grade Distributed Lock berbasis Redis ({@code SET NX PX} + <b>Owner-Verified Lua Unlock</b>).
- *
- * <p><b>TEACHING NOTE (Pertanyaan Favorit Interview Senior SE — "Bug Klasik Distributed Lock"):</b>
- * Kenapa saat {@code unlock()} kita TIDAK boleh langsung memanggil {@code redis.delete(lockKey)}?
- *
- * <p><b>Skenario Bencana Tanpa Owner Token:</b>
- * <ol>
- *   <li>Pod A mengunci {@code payroll:2026-12} dengan TTL 30 detik.</li>
- *   <li>Pod A mengalami GC pause selama 35 detik -> Lock di Redis expired otomatis!</li>
- *   <li>Pod B masuk dan berhasil mengunci {@code payroll:2026-12} lalu mulai menghitung gaji.</li>
- *   <li>Pod A bangun dari GC pause, menyelesaikan blok {@code finally}, dan memanggil {@code DEL payroll:2026-12}
- *       -> <b>Pod A BARU SAJA MENGHAPUS LOCK MILIK POD B!</b></li>
- *   <li>Pod C masuk dan menjalankan payroll bersamaan dengan Pod B -> <b>Gaji terbayar ganda!</b></li>
- * </ol>
- *
- * <p><b>Solusi Aman:</b>
- * Setiap caller menyimpan {@code ownerToken} (UUID unik) sebagai value lock, dan saat unlock
- * menjalankan <b>Lua Script atomik</b> yang hanya menghapus key JIKA value di Redis masih sama
- * dengan {@code ownerToken} miliknya!
+ * Production-Grade Distributed Lock backed by Redis ({@code SET NX PX} + Owner-Verified Lua Unlock
+ * + Owner-Verified Lua Lease Renewal) with strict <b>fail-closed</b> semantics on Redis failure.
  */
 @Service
 public class RedisDistributedLock {
 
     private static final Logger log = LoggerFactory.getLogger(RedisDistributedLock.class);
-    private static final String KEY_PREFIX = "pulsehr:lock:";
 
-    /**
-     * Compare-And-Delete atomik dalam Lua:
-     * Hanya hapus lock jika pemiliknya masih sama dengan ARGV[1].
-     */
     private static final DefaultRedisScript<Long> SAFE_UNLOCK_SCRIPT = new DefaultRedisScript<>(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -53,17 +37,32 @@ public class RedisDistributedLock {
             Long.class
     );
 
+    private static final DefaultRedisScript<Long> SAFE_RENEW_SCRIPT = new DefaultRedisScript<>(
+            """
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+            else
+                return 0
+            end
+            """,
+            Long.class
+    );
+
     private final StringRedisTemplate redisTemplate;
+    private final CircuitBreakerRegistry circuitBreakerRegistry;
 
     public RedisDistributedLock(StringRedisTemplate redisTemplate) {
-        this.redisTemplate = redisTemplate;
+        this(redisTemplate, null);
     }
 
-    /**
-     * Handle lock yang implement {@link AutoCloseable} sehingga bisa dipakai dengan
-     * {@code try-with-resources} (mustahil lupa melepaskan lock!).
-     */
-    public final class LockHandle implements AutoCloseable {
+    @Autowired
+    public RedisDistributedLock(StringRedisTemplate redisTemplate,
+                                CircuitBreakerRegistry circuitBreakerRegistry) {
+        this.redisTemplate = redisTemplate;
+        this.circuitBreakerRegistry = circuitBreakerRegistry;
+    }
+
+    public class LockHandle implements AutoCloseable {
         private final String fullKey;
         private final String ownerToken;
 
@@ -76,6 +75,10 @@ public class RedisDistributedLock {
             return ownerToken;
         }
 
+        public boolean renew(Duration ttl) {
+            return renewLease(fullKey, ownerToken, ttl);
+        }
+
         @Override
         public void close() {
             unlock(fullKey, ownerToken);
@@ -83,17 +86,26 @@ public class RedisDistributedLock {
     }
 
     /**
-     * Mencoba memperoleh distributed lock secara non-blocking.
-     *
-     * @param lockName nama resource yang dikunci (mis. {@code payroll:2026-12})
-     * @param ttl      batas waktu maksimal lock (mencegah deadlock jika pod mati mendadak)
-     * @return {@link Optional} berisi {@link LockHandle} jika berhasil, atau kosong jika sedang dipegang pod lain.
+     * Attempts to acquire the distributed lock. If Redis is unreachable or the circuit breaker is open,
+     * fails closed with {@link ErrorCode#LOCK_ACQUISITION_FAILED} (409) rather than 500 or allowing unsafe execution.
      */
     public Optional<LockHandle> tryLock(String lockName, Duration ttl) {
-        String fullKey = KEY_PREFIX + lockName;
+        String fullKey = buildKey(lockName);
         String ownerToken = UUID.randomUUID().toString();
 
-        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(fullKey, ownerToken, ttl);
+        Boolean acquired;
+        try {
+            acquired = executeWithCircuitBreaker(
+                    () -> redisTemplate.opsForValue().setIfAbsent(fullKey, ownerToken, ttl)
+            );
+        } catch (Exception ex) {
+            log.error("Distributed lock store unavailable for key={}; failing closed (409): {}", fullKey, ex.getMessage());
+            throw new BusinessRuleViolationException(
+                    ErrorCode.LOCK_ACQUISITION_FAILED,
+                    "Distributed lock service is temporarily unavailable; refusing critical batch execution safely"
+            );
+        }
+
         if (Boolean.TRUE.equals(acquired)) {
             log.info("Acquired distributed lock key={} token={}", fullKey, ownerToken);
             return Optional.of(new LockHandle(fullKey, ownerToken));
@@ -103,9 +115,21 @@ public class RedisDistributedLock {
         return Optional.empty();
     }
 
-    /**
-     * Melepaskan lock secara aman menggunakan Lua Compare-And-Delete.
-     */
+    public boolean renewLease(String fullKey, String ownerToken, Duration ttl) {
+        try {
+            Long result = executeWithCircuitBreaker(() -> redisTemplate.execute(
+                    SAFE_RENEW_SCRIPT,
+                    List.of(fullKey),
+                    ownerToken,
+                    String.valueOf(ttl.toMillis())
+            ));
+            return Long.valueOf(1L).equals(result);
+        } catch (Exception ex) {
+            log.warn("Error renewing distributed lock key={}: {}", fullKey, ex.getMessage());
+            return false;
+        }
+    }
+
     public boolean unlock(String fullKey, String ownerToken) {
         try {
             Long result = redisTemplate.execute(
@@ -122,5 +146,16 @@ public class RedisDistributedLock {
             log.error("Error releasing distributed lock key={}: {}", fullKey, ex.getMessage());
             return false;
         }
+    }
+
+    private <T> T executeWithCircuitBreaker(Supplier<T> action) {
+        if (circuitBreakerRegistry == null) {
+            return action.get();
+        }
+        return circuitBreakerRegistry.circuitBreaker("redisCache").executeSupplier(action);
+    }
+
+    private String buildKey(String lockName) {
+        return "pulsehr:t:" + TenantContext.currentTenantId() + ":lock:" + lockName;
     }
 }

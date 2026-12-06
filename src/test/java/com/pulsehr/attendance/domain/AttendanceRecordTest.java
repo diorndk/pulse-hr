@@ -110,4 +110,44 @@ class AttendanceRecordTest {
                     .isEqualTo(ErrorCode.INVALID_CLOCK_OUT_TIME);
         }
     }
+
+    @Nested
+    @DisplayName("4-Punch Daily Flow (CLOCK_IN -> BREAK_OUT -> BREAK_IN -> CLOCK_OUT)")
+    class BreakPunchBehavior {
+
+        @Test
+        @DisplayName("should subtract lunch break duration from total workDurationMinutes")
+        void shouldTrackBreakAndSubtractFromWorkDuration() {
+            AttendanceRecord record = AttendanceRecord.clockIn(
+                    1L, WORK_DATE, CLOCK_IN_TIME, -6.2, 106.8166, AttendanceStatus.ON_TIME, 0, null
+            );
+
+            // 12:00 WIB -> 13:00 WIB lunch break (60 minutes)
+            record.breakOut(Instant.parse("2026-12-03T05:00:00Z"));
+            assertThat(record.getStatus()).isEqualTo(AttendanceStatus.ON_BREAK);
+
+            record.breakIn(Instant.parse("2026-12-03T06:00:00Z"));
+            assertThat(record.getStatus()).isEqualTo(AttendanceStatus.ON_TIME);
+            assertThat(record.getBreakDurationMinutes()).isEqualTo(60);
+
+            // 18:00 WIB clock-out: 9h gross - 1h break = 480 net minutes
+            record.clockOut(Instant.parse("2026-12-03T11:00:00Z"), -6.2, 106.8166);
+            assertThat(record.getStatus()).isEqualTo(AttendanceStatus.COMPLETED);
+            assertThat(record.getWorkDurationMinutes()).isEqualTo(480);
+        }
+
+        @Test
+        @DisplayName("should reject clock-out while employee is still ON_BREAK")
+        void shouldRejectClockOutWhileOnBreak() {
+            AttendanceRecord record = AttendanceRecord.clockIn(
+                    1L, WORK_DATE, CLOCK_IN_TIME, -6.2, 106.8166, AttendanceStatus.ON_TIME, 0, null
+            );
+            record.breakOut(Instant.parse("2026-12-03T05:00:00Z"));
+
+            assertThatThrownBy(() -> record.clockOut(Instant.parse("2026-12-03T11:00:00Z"), -6.2, 106.8166))
+                    .isInstanceOf(BusinessRuleViolationException.class)
+                    .extracting(ex -> ((BusinessRuleViolationException) ex).getErrorCode())
+                    .isEqualTo(ErrorCode.INVALID_PUNCH_TRANSITION);
+        }
+    }
 }
